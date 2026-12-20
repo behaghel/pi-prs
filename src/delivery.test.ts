@@ -139,7 +139,7 @@ async function setup(
     code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "", killed: false, truncated: false,
   });
   const metadata = () => ({
-    number: state.number, url: url(), state: "OPEN", headRefOid: `sha-${state.batch}`,
+    number: state.number, url: url(), state: "OPEN", headRefOid: state.batch.toString(16).padStart(40, "0"),
     headRepositoryOwner: { login: "acme" },
   });
   const exec: ExtensionAPI["exec"] = async (name, args) => {
@@ -321,6 +321,47 @@ for (const mode of ["one-at-a-time", "all"] as const) {
     assertCustomDelivery(h);
   });
 }
+
+const request = `/pr watch --babysit https://github.com/acme/repo/pull/1/commits/${"1".padStart(40, "0")}`;
+
+test("real SDK: changing the head while loading feedback prevents delegation", async (t) => {
+  const h = await setup(t);
+  h.state.beforeFeedback = async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    h.state.batch = 2;
+  };
+  await h.session.prompt(request);
+  assert.equal(h.state.batch, 2);
+  assert.deepEqual(watchEntries(h), []);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.contexts, []);
+});
+
+test("real SDK: a commit URL constrains initial delegation, not subsequent revisions", async (t) => {
+  const h = await setup(t);
+  h.state.number = 2; // The same SHA is also on a different PR.
+  await h.session.prompt(request);
+  assert.deepEqual(watchEntries(h), []);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.contexts, []);
+
+  h.state.number = 1;
+  await h.session.prompt(request);
+  await h.session.waitForIdle();
+  assertCustomDelivery(h);
+  const target = h.states.at(-1)!.pullRequest!.target;
+  assert.equal(target.number, 1);
+  assert.deepEqual(watchEntries(h), [{ version: 1, target }]);
+  const { sessionManager } = h.session;
+  await h.close();
+  const resumed = await setup(t, "one-at-a-time", { sessionManager, branch: "feature", batch: 2 });
+  await resumed.session.waitForIdle();
+  assert.deepEqual(resumed.calls.map(([message]) => message.customType), [
+    FEEDBACK_MESSAGE_TYPE, CI_FAILURE_MESSAGE_TYPE,
+  ]);
+  await resumed.session.prompt("/pr unwatch");
+  assert.deepEqual(watchEntries(resumed).at(-1), { version: 1, target: null });
+});
 
 test("real SDK: idle babysitting starts with instructions and delivers each feedback message once", { timeout: 10000 }, async (t) => {
   const h = await setup(t);

@@ -32,7 +32,9 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     failFeedback: boolean;
     feedback: boolean;
     ciFailure: boolean;
+    ciHead?: string;
     beforeFeedback?: () => Promise<void>;
+    beforeHeadCheck?: () => Promise<void>;
   } = {
     branch: "feature",
     lifecycle: "OPEN",
@@ -52,7 +54,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     number: 1,
     url,
     state: state.lifecycle,
-    headRefOid: "sha-1",
+    headRefOid: "a".repeat(40),
     headRepositoryOwner: { login: "acme" },
   });
   const pi = {
@@ -145,6 +147,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         if (args.includes("headRefOid,state,statusCheckRollup")) {
           return response({
             ...metadata(),
+            headRefOid: state.ciHead ?? metadata().headRefOid,
             statusCheckRollup: state.ciFailure
               ? [
                   {
@@ -158,6 +161,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
               : [],
           });
         }
+        if (args.includes("headRefOid,state")) await state.beforeHeadCheck?.();
         if (!state.pullRequest)
           return { ...response("", 1), stderr: "no pull requests found" };
         return state.failDiscovery ? response("", 1) : response(metadata());
@@ -229,6 +233,61 @@ test("plain watch delivers feedback without injecting instructions", async (t) =
   await command.handler("watch", context());
   assert.deepEqual(messages, []);
   assert.deepEqual(deliveries, [FEEDBACK_MESSAGE_TYPE]);
+});
+
+const commitUrl = `https://github.com/acme/repo/pull/1/commits/${"a".repeat(40)}`;
+
+test("a plain watch accepts a matching PR commit without injecting instructions", async (t) => {
+  const h = await setup(t);
+  h.start();
+  await h.command.handler(`watch ${commitUrl}`, h.context());
+  assert.deepEqual(h.deliveries, [FEEDBACK_MESSAGE_TYPE]);
+});
+
+for (const [label, url] of [
+  ["host", commitUrl.replace("github.com", "github.example.com")],
+  ["repository", commitUrl.replace("acme/repo", "acme/other")],
+  ["revision", commitUrl.replace("a".repeat(40), "b".repeat(40))],
+] as const) {
+  test(`mismatched ${label} refuses the watch before delivery`, async (t) => {
+    const h = await setup(t);
+    h.start();
+    await h.command.handler(`watch --babysit ${url}`, h.context());
+    assert.equal(h.notifications.at(-1)?.type, "error");
+    assert.deepEqual(h.deliveries, []);
+    assert.equal(restoreWatch(h.sessionManager.getBranch()), undefined);
+  });
+}
+
+for (const ciHead of ["", "b".repeat(40)]) {
+  test(`missing or inconsistent head from the PR read refuses watch: ${ciHead}`, async (t) => {
+    const h = await setup(t);
+    h.state.ciHead = ciHead;
+    h.start();
+    await h.command.handler(`watch --babysit ${commitUrl}`, h.context());
+    assert.equal(h.notifications.at(-1)?.type, "error");
+    assert.deepEqual(h.deliveries, []);
+    assert.equal(restoreWatch(h.sessionManager.getBranch()), undefined);
+  });
+}
+
+test("unwatch during the final head check cancels targeted delivery", async (t) => {
+  const h = await setup(t);
+  h.state.beforeHeadCheck = () => h.command.handler("unwatch", h.context());
+  h.start();
+  await h.command.handler(`watch --babysit ${commitUrl}`, h.context());
+  assert.deepEqual(h.deliveries, []);
+  assert.equal(restoreWatch(h.sessionManager.getBranch()), undefined);
+});
+
+test("a branch switch during the final head check prevents targeted watch", async (t) => {
+  const h = await setup(t);
+  h.state.beforeHeadCheck = async () => { h.state.branch = "different"; };
+  h.start();
+  await h.command.handler(`watch --babysit ${commitUrl}`, h.context());
+  assert.equal(h.notifications.at(-1)?.type, "error");
+  assert.deepEqual(h.deliveries, []);
+  assert.equal(restoreWatch(h.sessionManager.getBranch()), undefined);
 });
 
 test("plain watch after babysitting does not inject another prompt", async (t) => {
@@ -308,15 +367,19 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
     "--babysit watch",
     "watch --unknown",
     "watch --babysit extra",
+    `watch ${commitUrl.slice(0, -1)}`,
+    `watch ${commitUrl} extra`,
+    `watch ${commitUrl}?query`,
+    `watch --babysit ${commitUrl.replace("/1/", "/0/")}`,
     "watch --babysit --babysit",
     "unwatch --babysit",
   ];
   await command.handler("", context());
   for (const args of invalid) await command.handler(args, context());
   assert.deepEqual(notifications, [
-    { text: "Usage: /pr watch [--babysit] | /pr unwatch", type: "info" },
+    { text: "Usage: /pr watch [--babysit] [PR-commit-URL] | /pr unwatch", type: "info" },
     ...invalid.map(() => ({
-      text: "Usage: /pr watch [--babysit] | /pr unwatch", type: "warning",
+      text: "Usage: /pr watch [--babysit] [PR-commit-URL] | /pr unwatch", type: "warning",
     })),
   ]);
   assert.deepEqual(messages, []);

@@ -77,6 +77,20 @@ Start watching with a prompt that asks pi to assess and handle review feedback:
 /pr watch --babysit
 ```
 
+To start only if the checkout resolves to a specific pull request at a specific
+revision, append its full GitHub PR commit URL to either watch command:
+
+```text
+/pr watch --babysit https://github.com/acme/repo/pull/42/commits/0123456789abcdef0123456789abcdef01234567
+```
+
+This checks the discovered PR, not an arbitrary URL or your local commit. If the
+PR differs, the checked-out branch changes during startup, or GitHub cannot
+confirm the open PR at that head, the new watch does not start. No new
+babysitting instructions or initial feedback are sent. Inspect the current PR
+before retrying; omitting the URL removes the check. Once watching, later
+commits on the same PR are followed normally, including after a restart.
+
 Once watching starts, `--babysit` sends a visible instruction message ahead of
 the initial review feedback and CI failures. The instructions and feedback use
 the same ordered delivery path: they start an agent turn when idle or queue as

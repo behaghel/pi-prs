@@ -16,6 +16,7 @@ import {
 } from "./ci.ts";
 import {
   type DiscoveredPullRequest,
+  type WatchExpectation,
   currentBranch,
   discoverPullRequest,
 } from "./discovery.ts";
@@ -76,7 +77,7 @@ export interface Poller {
   stop(): void;
   setCwd(cwd: string): void;
   /** Invoke onReady once watching starts, before initial feedback is delivered. */
-  watch(cwd: string, onReady?: () => void): Promise<WatchResult>;
+  watch(cwd: string, onReady?: () => void, expected?: WatchExpectation): Promise<WatchResult>;
   unwatch(): boolean;
   isWatching(): boolean;
   currentState(): PullRequestStateEvent | undefined;
@@ -465,7 +466,7 @@ export function createPoller(options: PollerOptions): Poller {
       branchInitialized = false;
       clearTarget();
     },
-    watch: async (nextCwd, onReady) => {
+    watch: async (nextCwd, onReady, expected) => {
       active = true;
       let token = ++generation;
       const request = {};
@@ -515,6 +516,13 @@ export function createPoller(options: PollerOptions): Poller {
             error: "No pull request found for the current branch",
           };
         }
+        if (expected && (
+          !samePullRequest(expected.target, result.pullRequest.target) ||
+          expected.target.url.toLowerCase() !== result.pullRequest.target.url.toLowerCase() ||
+          expected.headRefOid !== result.pullRequest.headRefOid
+        )) {
+          return { ok: false, error: "The current pull request does not match the requested PR commit" };
+        }
         if (
           !discovered ||
           !samePullRequest(discovered.target, result.pullRequest.target)
@@ -563,6 +571,20 @@ export function createPoller(options: PollerOptions): Poller {
             ok: false,
             error: `The pull request is ${snapshot.value.lifecycle}`,
           };
+        }
+        if (expected) {
+          if (!ci.value?.open || ci.value.headRefOid !== expected.headRefOid) {
+            return { ok: false, error: "Could not confirm the requested open PR commit" };
+          }
+          // Feedback can take several pages. Recheck after the last page, not
+          // just at discovery. Never retain the initial SHA as a watch filter.
+          const current = await ciHeadIsCurrent(pi, nextCwd, target, expected.headRefOid);
+          if (!active || generation !== token) return cancelled();
+          const checkedOut = await currentBranch(pi, nextCwd);
+          if (!active || generation !== token) return cancelled();
+          if (!current || checkedOut !== nextBranch) {
+            return { ok: false, error: "Could not revalidate the requested PR commit and branch" };
+          }
         }
         watching = true;
         pendingResume = undefined;

@@ -18,6 +18,7 @@ import {
   formatCiFailureMessage,
   registerCiFailureRenderer,
 } from "./ci-message.ts";
+import { parseWatchExpectation } from "./discovery.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
@@ -30,7 +31,7 @@ import {
   type WatchState,
 } from "./watch-state.ts";
 
-const USAGE = "Usage: /pr watch [--babysit] | /pr unwatch";
+const USAGE = "Usage: /pr watch [--babysit] [PR-commit-URL] | /pr unwatch";
 
 export default async function (pi: ExtensionAPI) {
   await loadHtmlConverter();
@@ -143,8 +144,10 @@ export default async function (pi: ExtensionAPI) {
         return;
       }
 
-      const babysit = words.length === 2 && words[1] === "--babysit";
-      if (action !== "watch" || (words.length !== 1 && !babysit)) {
+      const babysit = words[1] === "--babysit";
+      const [url, extra] = words.slice(babysit ? 2 : 1);
+      const expected = url ? parseWatchExpectation(url) : undefined;
+      if (action !== "watch" || extra || (url && !expected)) {
         ctx.ui.notify(USAGE, action ? "warning" : "info");
         return;
       }
@@ -165,6 +168,7 @@ export default async function (pi: ExtensionAPI) {
               );
             }
           : undefined,
+        expected,
       );
       if (!result.ok) {
         ctx.ui.notify(`Cannot watch pull request: ${result.error}`, "error");
