@@ -36,10 +36,27 @@ unresolved review feedback and current CI failures can still start a turn. The
 initial catch-up covers unresolved review threads, just like `/pr watch`; it
 doesn't replay historical conversation comments or review summaries.
 
-An explicit `/pr unwatch` stays stopped after resuming. Watching also stops if
-the checkout resolves to a different pull request, or the saved pull request
-closes or merges. Sessions from older versions need one plain `/pr watch` to
-save their watch state; this doesn't add babysitting instructions.
+### Monitor several pull requests
+
+```text
+/pr watch 42
+/pr watch --babysit https://github.com/acme/repo/pull/43
+/pr list
+/pr unwatch 42
+```
+
+A number selects a PR on the sole GitHub repository remote. With multiple
+repositories use the full PR URL of a configured remote. Adding a PR keeps
+the others. `/pr list` shows review and CI status. With several watches,
+`/pr unwatch` requires a number or URL. Stopping one survives a restart;
+closed or merged PRs stop automatically.
+
+Only the checkout watch drives the footer and agent turns. When you change
+branches the previous watch continues monitoring, as do explicitly selected
+PRs on other branches. These watches notify you about unresolved feedback
+and failing checks without changing branches, starting turns or scheduling
+background wakes. Even `--babysit` is deferred there. To act, return to the
+matching checkout and run `/pr watch --babysit` explicitly.
 
 CI messages include the commit, failed check names, and links. GitHub Actions
 failures also include short diagnostic excerpts as soon as the failed job
@@ -76,6 +93,20 @@ Start watching with a prompt that asks pi to assess and handle review feedback:
 ```text
 /pr watch --babysit
 ```
+
+To start only if the checkout resolves to a specific pull request at a specific
+revision, append its full GitHub PR commit URL to either watch command:
+
+```text
+/pr watch --babysit https://github.com/acme/repo/pull/42/commits/0123456789abcdef0123456789abcdef01234567
+```
+
+This checks the discovered PR, not an arbitrary URL or your local commit. If the
+PR differs, the checked-out branch changes during startup, or GitHub cannot
+confirm the open PR at that head, the new watch does not start. No new
+babysitting instructions or initial feedback are sent. Inspect the current PR
+before retrying; omitting the URL removes the check. Once watching, later
+commits on the same PR are followed normally, including after a restart.
 
 Once watching starts, `--babysit` sends a visible instruction message ahead of
 the initial review feedback and CI failures. The instructions and feedback use

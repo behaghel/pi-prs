@@ -139,7 +139,7 @@ async function setup(
     code: 0, stdout: typeof value === "string" ? value : JSON.stringify(value), stderr: "", killed: false, truncated: false,
   });
   const metadata = () => ({
-    number: state.number, url: url(), state: "OPEN", headRefOid: `sha-${state.batch}`,
+    number: state.number, url: url(), state: "OPEN", headRefOid: state.batch.toString(16).padStart(40, "0"),
     headRepositoryOwner: { login: "acme" },
   });
   const exec: ExtensionAPI["exec"] = async (name, args) => {
@@ -247,7 +247,11 @@ async function setup(
       result: async () => message,
     } as unknown as Stream;
   };
-  await session.bindExtensions({ onError: (error) => { errors.push(error); } });
+  const notices: string[] = [];
+  await session.bindExtensions({
+    onError: (error) => { errors.push(error); },
+    uiContext: { notify: (text: string) => { notices.push(text); } } as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
+  });
   await initialPoll.promise;
   if (!restored) {
     assert.equal(calls.length, 0, "a fresh session must not deliver feedback");
@@ -256,7 +260,7 @@ async function setup(
   state.branch = options.branch ?? "feature";
   return {
     session, state, calls, userCalls, babysitInputs, contexts, lifecycle, gate,
-    states, close, initialModel,
+    states, close, initialModel, notices,
     holdNextModel() {
       assert.equal(nextModel, undefined);
       nextModel = { entered: gate(), release: gate() };
@@ -321,6 +325,47 @@ for (const mode of ["one-at-a-time", "all"] as const) {
     assertCustomDelivery(h);
   });
 }
+
+const request = `/pr watch --babysit https://github.com/acme/repo/pull/1/commits/${"1".padStart(40, "0")}`;
+
+test("real SDK: changing the head while loading feedback prevents delegation", async (t) => {
+  const h = await setup(t);
+  h.state.beforeFeedback = async () => {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    h.state.batch = 2;
+  };
+  await h.session.prompt(request);
+  assert.equal(h.state.batch, 2);
+  assert.deepEqual(watchEntries(h), []);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.contexts, []);
+});
+
+test("real SDK: a commit URL constrains initial delegation, not subsequent revisions", async (t) => {
+  const h = await setup(t);
+  h.state.number = 2; // The same SHA is also on a different PR.
+  await h.session.prompt(request);
+  assert.deepEqual(watchEntries(h), []);
+  assert.deepEqual(h.calls, []);
+  assert.deepEqual(h.contexts, []);
+
+  h.state.number = 1;
+  await h.session.prompt(request);
+  await h.session.waitForIdle();
+  assertCustomDelivery(h);
+  const target = h.states.at(-1)!.pullRequest!.target;
+  assert.equal(target.number, 1);
+  assert.deepEqual(watchEntries(h), [{ version: 1, target }]);
+  const { sessionManager } = h.session;
+  await h.close();
+  const resumed = await setup(t, "one-at-a-time", { sessionManager, branch: "feature", batch: 2 });
+  await resumed.session.waitForIdle();
+  assert.deepEqual(resumed.calls.map(([message]) => message.customType), [
+    FEEDBACK_MESSAGE_TYPE, CI_FAILURE_MESSAGE_TYPE,
+  ]);
+  await resumed.session.prompt("/pr unwatch");
+  assert.deepEqual(watchEntries(resumed).at(-1), { version: 1, target: null });
+});
 
 test("real SDK: idle babysitting starts with instructions and delivers each feedback message once", { timeout: 10000 }, async (t) => {
   const h = await setup(t);
@@ -554,6 +599,30 @@ test("real SDK: unchanged saved watch resumes silently, but explicit babysitting
   assert.equal(texts.filter((text) => text.includes("Review finding 1:")).length, 1);
   assert.equal(texts.filter((text) => text.includes("Review finding 2:")).length, 1);
   await resumed.close();
+});
+
+test("real SDK: three successive creations survive disk restart and selective unwatch", { timeout: 10000 }, async (t) => {
+  const { h, sessionFile } = await savedWatch(t);
+  for (const number of [2, 3]) {
+    h.state.number = number;
+    h.state.branch = `feature-${number}`;
+    await h.session.prompt(`/pr watch --babysit https://github.com/acme/repo/pull/${number}/commits/${"1".padStart(40, "0")}`);
+    await h.session.waitForIdle();
+    assert.equal(h.states.at(-1)?.pullRequest?.target.number, number);
+  }
+  await h.close();
+  const reopen = () => setup(t, "one-at-a-time", {sessionFile, number: 3, branch: "feature-3"});
+  const r = await reopen();
+  await r.session.prompt("/pr list");
+  assert.deepEqual(r.notices.at(-1)?.match(/repo#\d/g)?.sort(), ["repo#1", "repo#2", "repo#3"]);
+  await r.session.prompt("/pr unwatch 2");
+  await r.close();
+  const last = await reopen();
+  await last.session.prompt("/pr list");
+  assert.deepEqual(last.notices.at(-1)?.match(/repo#\d/g)?.sort(), ["repo#1", "repo#3"]);
+  assert.deepEqual(last.calls, []);
+  assert.equal(last.states.at(-1)?.pullRequest?.watching, true);
+  await last.close();
 });
 
 test("real SDK: explicit unwatch persists across reopening and suppresses offline delivery", { timeout: 10000 }, async (t) => {

@@ -18,6 +18,8 @@ import {
   formatCiFailureMessage,
   registerCiFailureRenderer,
 } from "./ci-message.ts";
+import { label, monitors, resolveSelection, selector } from "./monitors.ts";
+import { currentBranch, discoverPullRequest, parseWatchExpectation } from "./discovery.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
@@ -30,7 +32,7 @@ import {
   type WatchState,
 } from "./watch-state.ts";
 
-const USAGE = "Usage: /pr watch [--babysit] | /pr unwatch";
+const USAGE = "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]";
 
 export default async function (pi: ExtensionAPI) {
   await loadHtmlConverter();
@@ -39,9 +41,15 @@ export default async function (pi: ExtensionAPI) {
   let savedTarget: PullRequestTarget | undefined;
 
   const footer = createFooterPublisher(pi);
+  const deferred = monitors(pi);
+  let babysitting = false;
+  let revision = 0;
 
   const poller = createPoller({
     pi,
+    onDetach: () => {
+      if (sessionActive && savedTarget) deferred.add(savedTarget, babysitting);
+    },
     onWatchChange: (target) => {
       if (!sessionActive) return;
       if (!target && !savedTarget) return;
@@ -51,9 +59,12 @@ export default async function (pi: ExtensionAPI) {
         target: target ?? null,
       });
       savedTarget = target;
+      babysitting = false;
+      if (target) deferred.remove(target);
     },
     onState: (state) => {
-      pi.events.emit(PI_PR_STATE_CHANNEL, state);
+      pi.events.emit(PI_PR_STATE_CHANNEL, { ...state, additive: true });
+      deferred.poll();
       footer.publish(state);
     },
     onCiFailure: (event) => {
@@ -121,7 +132,8 @@ export default async function (pi: ExtensionAPI) {
           label: "watch --babysit",
           description: "Watch and assess feedback, fix valid findings, reply and resolve",
         },
-        { value: "unwatch", label: "unwatch", description: "Stop watching" },
+        { value: "unwatch", label: "unwatch", description: "Stop watching one PR" },
+        { value: "list", label: "list", description: "List monitored pull requests" },
       ];
       const matches = options.filter((option) =>
         option.value.startsWith(prefix),
@@ -132,7 +144,33 @@ export default async function (pi: ExtensionAPI) {
       const words = args.trim().split(/\s+/).filter(Boolean);
       const action = words[0];
 
-      if (action === "unwatch" && words.length === 1) {
+      const watches = [...deferred.items.values()];
+      if (savedTarget) {
+        const state = poller.currentState();
+        const pr = state?.pullRequest;
+        watches.unshift({ target: savedTarget, babysit: babysitting,
+          status: state?.health === "ok" && pr?.watching
+            ? `checkout, ${pr.unresolvedThreadCount} unresolved, CI ${pr.ci?.state ?? "unknown"}`
+            : state?.health ?? "checking" });
+      }
+      if (action === "list" && words.length === 1) {
+        ctx.ui.notify(watches.map(w => `${label(w.target)} · ${w.babysit ? "babysit" : "watch"} · ${w.status ?? "checking"}`).join("\n") || "No pull request is being watched", "info");
+        return;
+      }
+      if (action === "unwatch" && (words.length === 1 || (words.length === 2 && selector(words[1]!)))) {
+        const spec = words[1]?.toLowerCase();
+        const matches = watches.filter(({target}) => !spec || String(target.number) === spec || target.url.toLowerCase() === spec);
+        if (matches.length > 1 || (spec && !matches.length)) {
+          ctx.ui.notify(matches.length ? "Specify one PR number or URL from /pr list" : "That pull request is not watched", "warning");
+          return;
+        }
+        ++revision;
+        const selected = matches[0]?.target;
+        if (selected && selected !== savedTarget) {
+          deferred.remove(selected);
+          ctx.ui.notify(`Stopped watching ${label(selected)}`, "info");
+          return;
+        }
         const stopped = poller.unwatch();
         ctx.ui.notify(
           stopped
@@ -143,16 +181,43 @@ export default async function (pi: ExtensionAPI) {
         return;
       }
 
-      const babysit = words.length === 2 && words[1] === "--babysit";
-      if (action !== "watch" || (words.length !== 1 && !babysit)) {
+      const babysit = words[1] === "--babysit";
+      const [url, extra] = words.slice(babysit ? 2 : 1);
+      let expected = url ? parseWatchExpectation(url) : undefined;
+      if (action !== "watch" || extra || (url && !expected && !selector(url))) {
         ctx.ui.notify(USAGE, action ? "warning" : "info");
         return;
       }
 
+      const token = ++revision;
+      if (url && !expected) {
+        const selected = await resolveSelection(pi, ctx.cwd, url);
+        if (token !== revision) return;
+        if (!selected) {
+          ctx.ui.notify("Cannot verify an open PR on a checkout remote. Use its full PR URL for multiple remotes.", "error");
+          return;
+        }
+        const branch = await currentBranch(pi, ctx.cwd);
+        if (token !== revision) return;
+        const current = await discoverPullRequest(pi, ctx.cwd, branch);
+        if (token !== revision) return;
+        if (!current.pullRequest || !samePullRequest(current.pullRequest.target, selected.target)) {
+          if (savedTarget && samePullRequest(savedTarget, selected.target)) {
+            ctx.ui.notify("Already watching this PR; checkout verification pending", "info");
+            return;
+          }
+          deferred.add(selected.target, babysit);
+          deferred.poll();
+          ctx.ui.notify(`Watching ${label(selected.target)}; agent follow-up deferred`, "info");
+          return;
+        }
+        expected = selected;
+      }
       const result = await poller.watch(
         ctx.cwd,
         babysit
           ? () => {
+              babysitting = true;
               // Use the same synchronous enqueue path as feedback. sendUserMessage
               // awaits input hooks before queuing, even while the agent is busy.
               pi.sendMessage(
@@ -165,6 +230,7 @@ export default async function (pi: ExtensionAPI) {
               );
             }
           : undefined,
+        expected,
       );
       if (!result.ok) {
         ctx.ui.notify(`Cannot watch pull request: ${result.error}`, "error");
@@ -182,7 +248,12 @@ export default async function (pi: ExtensionAPI) {
     // Shutdown stops timers, not the persisted watch intent. Rebuild from the
     // active branch on reattachment and tree navigation, without a babysit prompt.
     poller.stop();
-    const resume = restoreWatch(ctx.sessionManager.getBranch());
+    ++revision;
+    deferred.reset(ctx);
+    const entries = ctx.sessionManager.getBranch();
+    const resume = restoreWatch(entries);
+    const lastWatch = entries.findLastIndex(e => e.type === "custom" && e.customType === WATCH_STATE_TYPE);
+    babysitting = !!resume && entries.slice(lastWatch + 1).some(e => e.type === "custom_message" && e.customType === BABYSIT_MESSAGE_TYPE);
     savedTarget = resume?.target;
     sessionActive = true;
     poller.start(ctx.cwd, resume);
@@ -192,6 +263,8 @@ export default async function (pi: ExtensionAPI) {
 
   pi.on("session_shutdown", () => {
     sessionActive = false;
+    ++revision;
+    deferred.reset();
     poller.stop();
     footer.clear();
     footer.dispose();

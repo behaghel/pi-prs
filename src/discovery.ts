@@ -141,6 +141,18 @@ export function parsePullRequestUrl(
   return { host: hostRef.host, owner, name, number };
 }
 
+export type WatchExpectation = Pick<DiscoveredPullRequest, "target" | "headRefOid">;
+
+/** A constraint on discovery, never a URL to query instead of the checkout. */
+export function parseWatchExpectation(value: string): WatchExpectation | undefined {
+  const match = /^(https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*)\/commits\/([0-9a-fA-F]{40})$/.exec(value);
+  if (!match) return undefined;
+  const url = match[1]!;
+  const target = parsePullRequestUrl(url);
+  if (!target || !Number.isSafeInteger(target.number)) return undefined;
+  return { target: { ...target, url }, headRefOid: match[2]!.toLowerCase() };
+}
+
 function parseRemoteUrls(output: string): Map<string, string> {
   const remotes = new Map<string, string>();
   for (const line of output.split(/\r?\n/)) {
