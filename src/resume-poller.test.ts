@@ -78,6 +78,7 @@ async function until(condition: () => boolean) {
 
 function harness(onWatchChange?: (value: PullRequestTarget | undefined) => void) {
   const scenario = {
+    available: true,
     branch: "feature",
     target: { ...target },
     lifecycle: "OPEN",
@@ -159,6 +160,7 @@ function harness(onWatchChange?: (value: PullRequestTarget | undefined) => void)
   } as unknown as ExtensionAPI;
   const poller = createPoller({
     pi,
+    allow: () => scenario.available,
     onState: (value) => { states.push(value); },
     onFeedback: (_target, value) => { feedback.push(value); order.push("feedback"); },
     onCiFailure: (value) => { ci.push(value); order.push("ci"); },
@@ -187,6 +189,25 @@ function harness(onWatchChange?: (value: PullRequestTarget | undefined) => void)
     timerCount: () => timers.size,
   };
 }
+
+test("deferred review and CI stay unseen, and the next poll drops resolved findings", async () => {
+  const h = harness();
+  h.scenario.available = false;
+  h.scenario.threads.push(thread("pending"), thread("resolved-while-held"));
+  h.scenario.checks.push("failed");
+  h.poller.start("/repo", resume());
+  await h.settled();
+  assert.deepEqual(h.order, ["watch"]);
+  h.scenario.threads = [thread("pending"), thread("resolved-while-held", true)];
+  await h.tick();
+  assert.deepEqual(h.order, ["watch"]);
+  h.scenario.available = true;
+  await h.tick();
+  await h.tick();
+  assert.deepEqual(h.order, ["watch", "feedback", "ci"]);
+  assert.deepEqual(h.feedback.flat().map(item => item.id), ["pending"]);
+  h.poller.stop();
+});
 
 test("restoring the same PR does not replay delivered feedback or CI", async () => {
   const h = harness();

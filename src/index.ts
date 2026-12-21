@@ -24,7 +24,7 @@ import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
 import { FEEDBACK_MESSAGE_TYPE, registerFeedbackRenderer } from "./message.ts";
-import { createPoller } from "./poller.ts";
+import { type Candidate, createPoller } from "./poller.ts";
 import {
   restoreWatch,
   samePullRequest,
@@ -41,12 +41,19 @@ export default async function (pi: ExtensionAPI) {
   let savedTarget: PullRequestTarget | undefined;
 
   const footer = createFooterPublisher(pi);
-  const deferred = monitors(pi);
+  // Optional synchronous veto. The host can assess relevance out of band;
+  // the next poll must still find the event and validate its own watch.
+  const allow = (candidate: Candidate) => {
+    const request: Candidate & {allowed?: boolean} = {...candidate};
+    pi.events.emit("pi:availability:v1", request);
+    return request.allowed !== false;
+  };
+  const deferred = monitors(pi, allow);
   let babysitting = false;
   let revision = 0;
 
   const poller = createPoller({
-    pi,
+    pi, allow,
     onDetach: () => {
       if (sessionActive && savedTarget) deferred.add(savedTarget, babysitting);
     },

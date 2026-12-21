@@ -55,7 +55,19 @@ export interface ResumeWatch {
   ciFailureIds: string[];
 }
 
+export interface Candidate {
+  kind: "review" | "ci";
+  subject: string;
+  key: string;
+  summary: string;
+  head: string;
+  branch?: string;
+  observeOnly?: boolean;
+}
+
 export interface PollerOptions {
+  /** Applied to automatic delivery only, never to the explicit watch command. */
+  allow?: (candidate: Candidate) => boolean;
   pi: ExtensionAPI;
   onState: (state: PullRequestStateEvent) => void;
   onFeedback: (target: PullRequestTarget, feedback: ReviewFeedback[]) => void;
@@ -108,6 +120,7 @@ export function createPoller(options: PollerOptions): Poller {
   let discovered: DiscoveredPullRequest | undefined;
   let watching = false;
   let seen = new Set<string>();
+  const deferredOpen = new Set<string>();
   let seenCi = new Set<string>();
   // Invalidates in-flight work on watch changes, target changes, and shutdown.
   let generation = 0;
@@ -129,6 +142,7 @@ export function createPoller(options: PollerOptions): Poller {
     watching = false;
     pendingResume = undefined;
     resumeBaseline = false;
+    deferredOpen.clear();
     if (report && hadIntent) reportWatch(undefined);
     return token;
   };
@@ -199,6 +213,7 @@ export function createPoller(options: PollerOptions): Poller {
     target: PullRequestTarget,
     pollCwd: string,
     token: number,
+    initial = false,
   ): Promise<void> => {
     const current = () =>
       active &&
@@ -216,6 +231,12 @@ export function createPoller(options: PollerOptions): Poller {
       .filter((item) => !seenCi.has(item.id))
       .slice(0, 20);
     if (fresh.length === 0) return;
+    const candidate: Candidate = {
+      kind: "ci", subject: `${target.owner}/${target.name}#${target.number}`,
+      key: JSON.stringify([token, fresh.map(f => f.id)]), branch, head: snapshot.headRefOid,
+      summary: fresh.map(f => f.name).join(", ").slice(0, 1000),
+    };
+    if (!initial && options.allow && !options.allow(candidate)) return;
     const failures = await withCiDiagnostics(pi, pollCwd, target, fresh);
     if (!current()) return;
     const [sameHead, nextBranch] = await Promise.all([
@@ -223,6 +244,7 @@ export function createPoller(options: PollerOptions): Poller {
       currentBranch(pi, pollCwd),
     ]);
     if (!current() || !sameHead || nextBranch !== branch) return;
+    if (!initial && options.allow && !options.allow(candidate)) return;
     const delivered = seenCi;
     try {
       const accepted = onCiFailure({
@@ -394,11 +416,27 @@ export function createPoller(options: PollerOptions): Poller {
           (item) =>
             !snapshot.viewerLogin || item.author !== snapshot.viewerLogin,
         );
-        if (external.length > 0) {
-          try {
-            onFeedback(target, external);
-          } catch {
-            // Feedback consumers must not break the polling loop.
+        const open = new Set(snapshot.openFeedback.map(item => item.id));
+        const actionable = external.filter(item => !deferredOpen.has(item.id) || open.has(item.id));
+        deferredOpen.clear();
+        if (actionable.length > 0) {
+          const allowed = !options.allow || options.allow({
+            kind: "review", subject: `${target.owner}/${target.name}#${target.number}`,
+            key: JSON.stringify([token, actionable.map(f => f.id)]), branch, head: discovered.headRefOid,
+            summary: actionable.slice(0, 5).map(f => `${f.path ?? ""}: ${f.body.slice(0, 160)}`).join("\n"),
+          });
+          if (!allowed) {
+            // Re-read on the next poll. Never deliver a stale captured review.
+            for (const item of actionable) {
+              seen.delete(item.id);
+              if (open.has(item.id)) deferredOpen.add(item.id);
+            }
+          } else {
+            try {
+              onFeedback(target, actionable);
+            } catch {
+              // Feedback consumers must not break the polling loop.
+            }
           }
         }
       }
@@ -613,7 +651,7 @@ export function createPoller(options: PollerOptions): Poller {
         if (snapshot.value.openFeedback.length > 0) {
           onFeedback(target, snapshot.value.openFeedback);
         }
-        if (ci.value) await deliverCi(ci.value, target, nextCwd, token);
+        if (ci.value) await deliverCi(ci.value, target, nextCwd, token, true);
         if (!active || generation !== token) return cancelled();
         return { ok: true, target };
       } finally {

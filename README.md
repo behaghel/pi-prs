@@ -86,6 +86,17 @@ Stop watching:
 This stops both review and CI feedback; footer updates continue. Watching also
 stops automatically when the pull request closes or merges.
 
+### Optional availability check
+
+A companion extension can listen on `pi:availability:v1` and synchronously
+set `request.allowed = false` to defer an automatic review or CI batch.
+The request contains `kind`, `subject`, `key`, `head`, a short untrusted
+`summary` and the checkout `branch` when applicable. Recheck on each offer:
+`pi-prs` retains the watch and fetches fresh findings on later polls instead
+of sending captured messages. `observeOnly` events from other babysat PRs
+are advisory and cannot start turns. Without a listener, delivery is unchanged.
+Explicit watch startup (including the initial batch) is not an automatic poll.
+
 ### Babysit review feedback
 
 Start watching with a prompt that asks pi to assess and handle review feedback:
