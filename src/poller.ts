@@ -63,6 +63,8 @@ export interface PollerOptions {
   onCiFailure?: (event: CiFailureEvent) => boolean | void;
   /** Watch intent changes only; stopping the poller preserves the intent. */
   onWatchChange?: (target: PullRequestTarget | undefined) => void;
+  /** The checkout moved away; keep observing this PR without starting turns. */
+  onDetach?: () => void;
   timers?: PollerTimer;
 }
 
@@ -139,7 +141,10 @@ export function createPoller(options: PollerOptions): Poller {
     seenCi = new Set<string>();
     ciStatus = undefined;
     unresolvedThreadCount = 0;
-    if (report && hadIntent) reportWatch(undefined);
+    if (report && hadIntent) {
+      options.onDetach?.();
+      reportWatch(undefined);
+    }
     return token;
   };
 
@@ -295,6 +300,7 @@ export function createPoller(options: PollerOptions): Poller {
         (!samePullRequest(restore.target, nextPullRequest.target) ||
           nextPullRequest.lifecycle !== "open")
       ) {
+        if (!samePullRequest(restore.target, nextPullRequest.target)) options.onDetach?.();
         const token = endWatch();
         if (!active || generation !== token) return;
       }

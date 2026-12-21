@@ -35,6 +35,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     ciHead?: string;
     beforeFeedback?: () => Promise<void>;
     beforeHeadCheck?: () => Promise<void>;
+    remote?: string;
   } = {
     branch: "feature",
     lifecycle: "OPEN",
@@ -93,7 +94,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         if (args.includes("symbolic-ref")) return response(state.branch);
         if (args.includes("rev-parse")) return response("origin/feature");
         if (args.includes("config"))
-          return response("remote.origin.url https://github.com/acme/repo.git");
+          return response(state.remote ?? "remote.origin.url https://github.com/acme/repo.git");
       }
       if (name === "gh" && args[0] === "api") {
         const query = args.find((arg) => arg.startsWith("query=")) ?? "";
@@ -144,6 +145,9 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         );
       }
       if (name === "gh" && args[0] === "pr" && args[1] === "view") {
+        if (args[2]?.startsWith("https://") && args.includes("number,url,state,headRefOid")) {
+          return response({ ...metadata(), number: Number(args[2].split("/").at(-1)), url: args[2] });
+        }
         if (args.includes("headRefOid,state,statusCheckRollup")) {
           return response({
             ...metadata(),
@@ -233,6 +237,68 @@ test("plain watch delivers feedback without injecting instructions", async (t) =
   await command.handler("watch", context());
   assert.deepEqual(messages, []);
   assert.deepEqual(deliveries, [FEEDBACK_MESSAGE_TYPE]);
+});
+
+test("three watches survive restart; other branches notify without agent turns and stop individually", async (t) => {
+  const h = await setup(t);
+  h.start();
+  const run = (args: string) => h.command.handler(args, h.context());
+  await run("watch --babysit");
+  await run("watch 2");
+  await run("watch --babysit https://github.com/acme/repo/pull/3");
+  await run("watch 2");
+  await run("unwatch");
+  await run("list");
+  assert.deepEqual(h.notifications.at(-1)?.text.match(/repo#\d/g)?.sort(), ["repo#1", "repo#2", "repo#3"]);
+  assert.deepEqual(h.deliveries, ["prompt", FEEDBACK_MESSAGE_TYPE]);
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.ciFailure = true;
+  r.start();
+  await waitUntil(() => [2,3].every(n => r.notifications.some(({text}) => text.includes(`repo#${n}`) && text.includes("failed"))));
+  await r.command.handler("unwatch 2", r.context());
+  await r.command.handler("list", r.context());
+  assert.deepEqual(r.notifications.at(-1)?.text.match(/repo#\d/g)?.sort(), ["repo#1", "repo#3"]);
+  assert.ok(r.deliveries.length <= 1);
+  assert.equal(restoreWatch(r.sessionManager.getBranch())?.target.number, 1);
+});
+
+test("restored monitors do not query a removed remote", async (t) => {
+  const h = await setup(t);
+  h.start();
+  await h.command.handler("watch 2", h.context());
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.remote = "";
+  r.start();
+  await new Promise(resolve => setImmediate(resolve));
+  await r.command.handler("list", r.context());
+  assert.match(r.notifications.at(-1)!.text, /remote unavailable/);
+  assert.ok(!r.execCalls.some(call => call.includes("/pull/2")));
+});
+
+test("unwatch while a deferred review is in flight suppresses its notification", async (t) => {
+  const h = await setup(t);
+  h.start();
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let started = false;
+  h.state.beforeFeedback = () => { started = true; return gate; };
+  await h.command.handler("watch 2", h.context());
+  await waitUntil(() => started);
+  await h.command.handler("unwatch 2", h.context());
+  release();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(h.notifications.at(-1)!.text, /Stopped watching/);
+  assert.deepEqual(h.deliveries, []);
+});
+
+test("explicit selection refuses foreign repositories", async (t) => {
+  const h = await setup(t);
+  h.start();
+  await h.command.handler("watch https://github.com/acme/other/pull/2", h.context());
+  assert.equal(h.notifications.at(-1)?.type, "error");
+  assert.deepEqual(h.deliveries, []);
 });
 
 const commitUrl = `https://github.com/acme/repo/pull/1/commits/${"a".repeat(40)}`;
@@ -351,7 +417,7 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
   const { command, context, notifications, messages, execCalls } = await setup(t);
   const complete = command.getArgumentCompletions!;
   assert.deepEqual((await complete(""))?.map((item) => item.value), [
-    "watch", "watch --babysit", "unwatch",
+    "watch", "watch --babysit", "unwatch", "list",
   ]);
   for (const prefix of ["watch ", "watch --b"]) {
     assert.deepEqual((await complete(prefix))?.map((item) => item.value), [
@@ -377,9 +443,9 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
   await command.handler("", context());
   for (const args of invalid) await command.handler(args, context());
   assert.deepEqual(notifications, [
-    { text: "Usage: /pr watch [--babysit] [PR-commit-URL] | /pr unwatch", type: "info" },
+    { text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]", type: "info" },
     ...invalid.map(() => ({
-      text: "Usage: /pr watch [--babysit] [PR-commit-URL] | /pr unwatch", type: "warning",
+      text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]", type: "warning",
     })),
   ]);
   assert.deepEqual(messages, []);

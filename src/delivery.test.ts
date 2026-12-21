@@ -247,7 +247,11 @@ async function setup(
       result: async () => message,
     } as unknown as Stream;
   };
-  await session.bindExtensions({ onError: (error) => { errors.push(error); } });
+  const notices: string[] = [];
+  await session.bindExtensions({
+    onError: (error) => { errors.push(error); },
+    uiContext: { notify: (text: string) => { notices.push(text); } } as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
+  });
   await initialPoll.promise;
   if (!restored) {
     assert.equal(calls.length, 0, "a fresh session must not deliver feedback");
@@ -256,7 +260,7 @@ async function setup(
   state.branch = options.branch ?? "feature";
   return {
     session, state, calls, userCalls, babysitInputs, contexts, lifecycle, gate,
-    states, close, initialModel,
+    states, close, initialModel, notices,
     holdNextModel() {
       assert.equal(nextModel, undefined);
       nextModel = { entered: gate(), release: gate() };
@@ -595,6 +599,30 @@ test("real SDK: unchanged saved watch resumes silently, but explicit babysitting
   assert.equal(texts.filter((text) => text.includes("Review finding 1:")).length, 1);
   assert.equal(texts.filter((text) => text.includes("Review finding 2:")).length, 1);
   await resumed.close();
+});
+
+test("real SDK: three successive creations survive disk restart and selective unwatch", { timeout: 10000 }, async (t) => {
+  const { h, sessionFile } = await savedWatch(t);
+  for (const number of [2, 3]) {
+    h.state.number = number;
+    h.state.branch = `feature-${number}`;
+    await h.session.prompt(`/pr watch --babysit https://github.com/acme/repo/pull/${number}/commits/${"1".padStart(40, "0")}`);
+    await h.session.waitForIdle();
+    assert.equal(h.states.at(-1)?.pullRequest?.target.number, number);
+  }
+  await h.close();
+  const reopen = () => setup(t, "one-at-a-time", {sessionFile, number: 3, branch: "feature-3"});
+  const r = await reopen();
+  await r.session.prompt("/pr list");
+  assert.deepEqual(r.notices.at(-1)?.match(/repo#\d/g)?.sort(), ["repo#1", "repo#2", "repo#3"]);
+  await r.session.prompt("/pr unwatch 2");
+  await r.close();
+  const last = await reopen();
+  await last.session.prompt("/pr list");
+  assert.deepEqual(last.notices.at(-1)?.match(/repo#\d/g)?.sort(), ["repo#1", "repo#3"]);
+  assert.deepEqual(last.calls, []);
+  assert.equal(last.states.at(-1)?.pullRequest?.watching, true);
+  await last.close();
 });
 
 test("real SDK: explicit unwatch persists across reopening and suppresses offline delivery", { timeout: 10000 }, async (t) => {
