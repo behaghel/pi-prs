@@ -62,7 +62,7 @@ export interface Candidate {
   summary: string;
   head: string;
   branch?: string;
-  observeOnly?: boolean;
+  sessionWatch?: boolean;
 }
 
 export interface PollerOptions {

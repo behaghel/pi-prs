@@ -183,6 +183,8 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
       sessionManager,
       hasUI: false,
       isIdle: () => idle,
+      hasPendingMessages: () => false,
+      isProjectTrusted: () => true,
       ui: {
         notify: (text: string, type: string) => {
           notifications.push({ text, type });
@@ -239,7 +241,37 @@ test("plain watch delivers feedback without injecting instructions", async (t) =
   assert.deepEqual(deliveries, [FEEDBACK_MESSAGE_TYPE]);
 });
 
-test("three watches survive restart; other branches notify without agent turns and stop individually", async (t) => {
+test("#1259: a session babysits another branch at the next available poll, once", async (t) => {
+  const h = await setup(t);
+  let held = true;
+  h.pi.events.on("pi:availability:v1", raw => {
+    (raw as {allowed: boolean}).allowed = !held;
+  });
+  h.start();
+  const poll = async () => {
+    await h.command.handler("watch --babysit 1259", h.context());
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await poll();
+  assert.deepEqual(h.deliveries, []);
+  held = false;
+  await poll();
+  await poll();
+  assert.equal(h.customMessages.length, 1);
+  const [message, options] = h.customMessages[0];
+  assert.equal(message.customType, FEEDBACK_MESSAGE_TYPE);
+  assert.match(String(message.content), /pull\/1259/);
+  assert.match(String(message.content), /return to the interrupted/i);
+  assert.equal(options?.triggerTurn, true);
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.ciFailure = true;
+  r.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(r.deliveries, [CI_FAILURE_MESSAGE_TYPE]);
+});
+
+test("three watches survive restart; only babysat other branches start turns and stop individually", async (t) => {
   const h = await setup(t);
   h.start();
   const run = (args: string) => h.command.handler(args, h.context());
@@ -250,7 +282,8 @@ test("three watches survive restart; other branches notify without agent turns a
   await run("unwatch");
   await run("list");
   assert.deepEqual(h.notifications.at(-1)?.text.match(/repo#\d/g)?.sort(), ["repo#1", "repo#2", "repo#3"]);
-  assert.deepEqual(h.deliveries, ["prompt", FEEDBACK_MESSAGE_TYPE]);
+  await waitUntil(() => h.customMessages.length === 2);
+  assert.deepEqual(h.deliveries, ["prompt", FEEDBACK_MESSAGE_TYPE, FEEDBACK_MESSAGE_TYPE]);
   h.lifecycle.get("session_shutdown")!({});
   const r = await setup(t, h.sessionManager);
   r.state.ciFailure = true;
@@ -259,8 +292,19 @@ test("three watches survive restart; other branches notify without agent turns a
   await r.command.handler("unwatch 2", r.context());
   await r.command.handler("list", r.context());
   assert.deepEqual(r.notifications.at(-1)?.text.match(/repo#\d/g)?.sort(), ["repo#1", "repo#3"]);
-  assert.ok(r.deliveries.length <= 1);
+  const targets = r.customMessages.map(([m]) => (m.details as {target: {number: number}}).target.number);
+  assert.ok(targets.includes(3));
+  assert.ok(!targets.includes(2));
   assert.equal(restoreWatch(r.sessionManager.getBranch())?.target.number, 1);
+});
+
+test("session findings must still match the selected PR head before delivery", async (t) => {
+  const h = await setup(t);
+  h.state.ciHead = "b".repeat(40);
+  h.start();
+  await h.command.handler("watch --babysit 1259", h.context());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.deliveries, []);
 });
 
 test("restored monitors do not query a removed remote", async (t) => {
@@ -284,7 +328,7 @@ test("unwatch while a deferred review is in flight suppresses its notification",
   const gate = new Promise<void>(resolve => { release = resolve; });
   let started = false;
   h.state.beforeFeedback = () => { started = true; return gate; };
-  await h.command.handler("watch 2", h.context());
+  await h.command.handler("watch --babysit 2", h.context());
   await waitUntil(() => started);
   await h.command.handler("unwatch 2", h.context());
   release();

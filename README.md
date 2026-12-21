@@ -51,12 +51,18 @@ the others. `/pr list` shows review and CI status. With several watches,
 `/pr unwatch` requires a number or URL. Stopping one survives a restart;
 closed or merged PRs stop automatically.
 
-Only the checkout watch drives the footer and agent turns. When you change
-branches the previous watch continues monitoring, as do explicitly selected
-PRs on other branches. These watches notify you about unresolved feedback
-and failing checks without changing branches, starting turns or scheduling
-background wakes. Even `--babysit` is deferred there. To act, return to the
-matching checkout and run `/pr watch --babysit` explicitly.
+Only the checkout watch drives the footer. A babysitting delegation belongs
+to the session: changing branches or explicitly babysitting another PR keeps
+review and CI turns enabled for that PR. Plain additional watches only notify.
+Existing saved `--babysit` watches can start turns when you reload. Stop any
+unwanted delegations with `/pr unwatch NUMBER` before upgrading.
+
+For another branch, Pi verifies the watched URL and open GitHub head before
+sending a scoped follow-up. The agent should preserve the current task, use
+the appropriate worktree or safely switch branches, verify the target before
+editing and return to the interrupted task afterwards. The watcher itself
+does not run checkout commands. Additional watches send failed check names
+and links, without fetching job logs.
 
 CI messages include the commit, failed check names, and links. GitHub Actions
 failures also include short diagnostic excerpts as soon as the failed job
@@ -93,8 +99,9 @@ set `request.allowed = false` to defer an automatic review or CI batch.
 The request contains `kind`, `subject`, `key`, `head`, a short untrusted
 `summary` and the checkout `branch` when applicable. Recheck on each offer:
 `pi-prs` retains the watch and fetches fresh findings on later polls instead
-of sending captured messages. `observeOnly` events from other babysat PRs
-are advisory and cannot start turns. Without a listener, delivery is unchanged.
+of sending captured messages. `sessionWatch: true` identifies a babysat PR
+whose head is verified against GitHub rather than the current checkout.
+Without a listener, additional babysat watches still wait for an idle session.
 Explicit watch startup (including the initial batch) is not an automatic poll.
 
 ### Babysit review feedback

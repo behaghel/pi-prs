@@ -215,7 +215,7 @@ export default async function (pi: ExtensionAPI) {
           }
           deferred.add(selected.target, babysit);
           deferred.poll();
-          ctx.ui.notify(`Watching ${label(selected.target)}; agent follow-up deferred`, "info");
+          ctx.ui.notify(`Watching ${label(selected.target)}; ${babysit ? "session babysitting" : "notifications only"}`, "info");
           return;
         }
         expected = selected;
