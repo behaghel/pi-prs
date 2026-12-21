@@ -1,13 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { PullRequestTarget } from "./api.ts";
+import { PI_PR_PROTOCOL, type PullRequestTarget, type CiFailureEvent, type FeedbackEvent } from "./api.ts";
+import { babysitPrompt } from "./babysit.ts";
+import { CI_FAILURE_MESSAGE_TYPE, formatCiFailureMessage } from "./ci-message.ts";
+import { FEEDBACK_MESSAGE_TYPE } from "./message.ts";
+import { formatModelMessage } from "./format.ts";
 import { fetchCiSnapshot } from "./ci.ts";
 import { createRepositoryContext, parsePullRequestUrl, parsePullRequestView } from "./discovery.ts";
 import { gh, git } from "./exec.ts";
 import type { Candidate } from "./poller.ts";
 import { fetchFeedback } from "./feedback.ts";
-import { samePullRequest } from "./watch-state.ts";
+import { deliveredFor, samePullRequest } from "./watch-state.ts";
 
-// Only the checkout watch may publish footer state, start turns or delegate a wake.
+// Retain the original storage key for existing session delegations.
 const TYPE = "pi-prs-deferred-watches";
 const urlPattern = /^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/;
 export const selector = (text: string) => /^[1-9]\d*$/.test(text) || urlPattern.test(text);
@@ -20,6 +24,8 @@ type Monitor = {
   status?: string;
   fingerprint?: string;
   seen?: Set<string>;
+  delivered?: Set<string>;
+  baseline?: Set<string>;
 };
 
 async function remoteUrls(pi: ExtensionAPI, cwd: string) {
@@ -81,6 +87,7 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
       if (!reviews.value || !ci.value?.open) throw Error("No current snapshot");
       const { feedback: all, openFeedback, viewerLogin } = reviews.value;
       const external = all.filter(f => !viewerLogin || f.author !== viewerLogin);
+      item.baseline ??= new Set(external.map(f => f.id));
       const fresh = item.seen && external.some(f => !item.seen!.has(f.id));
       item.seen = new Set(external.map(f => f.id));
       const feedback = openFeedback.filter(f => !viewerLogin || f.author !== viewerLogin);
@@ -88,21 +95,55 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
       item.status = `${reviews.value.unresolvedThreadCount} unresolved, CI ${ci.value.status?.state ?? "unknown"}`;
       if (fresh || (item.fingerprint !== fingerprint && (feedback.length || ci.value.failures.length))) {
         const reason = fresh ? "new feedback · " : "";
-        ctx.ui.notify(`${label(target)} · ${reason}${item.status} · follow-up deferred`, "info");
+        ctx.ui.notify(`${label(target)} · ${reason}${item.status}`, "info");
       }
-      // Never promote a different checkout to an actionable watch. Offer
-      // current findings for advisory triage only, including after busy work.
-      if (item.babysit && feedback.length) assess({
-        kind: "review", subject: label(target), observeOnly: true,
-        key: JSON.stringify(feedback.map(f => f.id)), head: ci.value.headRefOid,
-        summary: feedback.slice(0, 5).map(f => `${f.path ?? ""}: ${f.body.slice(0, 160)}`).join("\n"),
-      });
-      if (item.babysit && ci.value.failures.length) assess({
-        kind: "ci", subject: label(target), observeOnly: true,
-        key: JSON.stringify(ci.value.failures.map(f => f.id)), head: ci.value.headRefOid,
-        summary: ci.value.failures.map(f => f.name).join(", ").slice(0, 1000),
-      });
       item.fingerprint = fingerprint;
+      const available = () => current() && ctx.isIdle() && !ctx.hasPendingMessages() && ctx.isProjectTrusted();
+      if (!item.babysit || !available()) return;
+      const head = ci.value.headRefOid;
+      if (!/^[a-f\d]{40}$/i.test(head) || lifecycle !== "open") return;
+      if (!item.delivered) {
+        const past = deliveredFor(ctx.sessionManager.getBranch(), target);
+        item.delivered = new Set([...past.feedbackIds, ...past.ciFailureIds]);
+      }
+      const delivered = item.delivered;
+      const unseen = (f: {id: string}) => !delivered.has(f.id);
+      const open = new Set(feedback.map(f => f.id));
+      const reviewsDue = external.filter(f => unseen(f) &&
+        (f.kind === "inline" ? open.has(f.id) : !item.baseline!.has(f.id)));
+      const failures = ci.value.failures.filter(unseen).slice(0, 20);
+      if (!reviewsDue.length && !failures.length) return;
+      // Verify the canonical URL and live head against GitHub, not the
+      // unrelated local branch. Recheck cancellation after the last await.
+      const live = await resolveSelection(pi, ctx.cwd, target.url);
+      if (!available() || live?.headRefOid !== head) return;
+      const source = {protocol: PI_PR_PROTOCOL, source: "pi-prs", target} as const;
+      const offer = (kind: Candidate["kind"], ids: string[], summary: string) =>
+        ids.length > 0 && assess({
+          kind, subject: label(target), sessionWatch: true,
+          key: JSON.stringify(ids), head, summary,
+        }) && available();
+      // Keep delegation and evidence in a single turn; never let a bare
+      // babysitting prompt apply to the unrelated checkout watch.
+      const send = (customType: string, details: FeedbackEvent | CiFailureEvent, body: string) => {
+        const content = `Session babysitting: ${target.url} at ${head}. The instructions below apply only to this PR, not the current checkout.
+Preserve the interrupted task and its working state. Verify the open PR, repository, branch and head before acting. Locate its worktree or safely switch branches; do not overwrite or discard changes. If unsafe, report the blocker. After handling or blocking, return to the interrupted worktree, branch and task.
+
+${babysitPrompt(label(target))}\n\n${body}`;
+        pi.sendMessage({customType, details, content, display: true}, {deliverAs: "followUp", triggerTurn: true});
+      };
+      const summary = reviewsDue.slice(0, 5)
+        .map(f => `${f.path ?? ""}: ${f.body.slice(0, 160)}`).join("\n");
+      if (offer("review", reviewsDue.map(f => f.id), summary)) {
+        send(FEEDBACK_MESSAGE_TYPE, {...source, feedback: reviewsDue}, formatModelMessage(target, reviewsDue));
+        for (const f of reviewsDue) delivered.add(f.id);
+        return;
+      }
+      if (offer("ci", failures.map(f => f.id), failures.map(f => f.name).join(", ").slice(0, 1000))) {
+        const event = {...source, headRefOid: head, failures};
+        send(CI_FAILURE_MESSAGE_TYPE, event, formatCiFailureMessage(event));
+        for (const f of failures) delivered.add(f.id);
+      }
     } catch {
       if (current()) item.status = "refresh failed";
     } finally {

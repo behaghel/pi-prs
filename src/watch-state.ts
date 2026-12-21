@@ -61,6 +61,10 @@ export function restoreWatch(
   const target = savedTarget(latest.data);
   if (!target) return undefined;
 
+  return deliveredFor(entries, target);
+}
+
+export function deliveredFor(entries: readonly SessionEntry[], target: PullRequestTarget): ResumeWatch {
   // Only persisted deliveries count. Feedback still queued when Pi shut down
   // must remain eligible for delivery after reattaching the session.
   const feedbackIds = new Set<string>();
