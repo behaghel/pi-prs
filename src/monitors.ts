@@ -3,6 +3,7 @@ import type { PullRequestTarget } from "./api.ts";
 import { fetchCiSnapshot } from "./ci.ts";
 import { createRepositoryContext, parsePullRequestUrl, parsePullRequestView } from "./discovery.ts";
 import { gh, git } from "./exec.ts";
+import type { Candidate } from "./poller.ts";
 import { fetchFeedback } from "./feedback.ts";
 import { samePullRequest } from "./watch-state.ts";
 
@@ -39,7 +40,7 @@ export async function resolveSelection(pi: ExtensionAPI, cwd: string, text: stri
       key(pr.target) === url.toLowerCase() && /^[a-f\d]{40}$/i.test(pr.headRefOid)) return pr;
 }
 
-export function monitors(pi: ExtensionAPI) {
+export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean) {
   const items = new Map<string, Monitor>();
   const pending = new Set<Monitor>();
   let context: ExtensionContext | undefined;
@@ -89,6 +90,18 @@ export function monitors(pi: ExtensionAPI) {
         const reason = fresh ? "new feedback · " : "";
         ctx.ui.notify(`${label(target)} · ${reason}${item.status} · follow-up deferred`, "info");
       }
+      // Never promote a different checkout to an actionable watch. Offer
+      // current findings for advisory triage only, including after busy work.
+      if (item.babysit && feedback.length) assess({
+        kind: "review", subject: label(target), observeOnly: true,
+        key: JSON.stringify(feedback.map(f => f.id)), head: ci.value.headRefOid,
+        summary: feedback.slice(0, 5).map(f => `${f.path ?? ""}: ${f.body.slice(0, 160)}`).join("\n"),
+      });
+      if (item.babysit && ci.value.failures.length) assess({
+        kind: "ci", subject: label(target), observeOnly: true,
+        key: JSON.stringify(ci.value.failures.map(f => f.id)), head: ci.value.headRefOid,
+        summary: ci.value.failures.map(f => f.name).join(", ").slice(0, 1000),
+      });
       item.fingerprint = fingerprint;
     } catch {
       if (current()) item.status = "refresh failed";
