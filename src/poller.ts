@@ -56,7 +56,7 @@ export interface ResumeWatch {
 }
 
 export interface Candidate {
-  kind: "review" | "ci";
+  kind: "review" | "ci" | "conflict";
   subject: string;
   key: string;
   summary: string;

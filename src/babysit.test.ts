@@ -33,6 +33,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     feedback: boolean;
     ciFailure: boolean;
     ciHead?: string;
+    mergeStateStatus?: string;
     beforeFeedback?: () => Promise<void>;
     beforeHeadCheck?: () => Promise<void>;
     remote?: string;
@@ -57,6 +58,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     state: state.lifecycle,
     headRefOid: "a".repeat(40),
     headRepositoryOwner: { login: "acme" },
+    mergeStateStatus: state.mergeStateStatus,
   });
   const pi = {
     events: {
@@ -145,10 +147,10 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         );
       }
       if (name === "gh" && args[0] === "pr" && args[1] === "view") {
-        if (args[2]?.startsWith("https://") && args.includes("number,url,state,headRefOid")) {
+        if (args[2]?.startsWith("https://") && args.some(arg => arg.startsWith("number,url,state,headRefOid"))) {
           return response({ ...metadata(), number: Number(args[2].split("/").at(-1)), url: args[2] });
         }
-        if (args.includes("headRefOid,state,statusCheckRollup")) {
+        if (args.some(arg => arg.startsWith("headRefOid,state,statusCheckRollup"))) {
           return response({
             ...metadata(),
             headRefOid: state.ciHead ?? metadata().headRefOid,
@@ -337,10 +339,41 @@ test("unwatch while a deferred review is in flight suppresses its notification",
   assert.deepEqual(h.deliveries, []);
 });
 
-test("explicit selection refuses foreign repositories", async (t) => {
+test("URL babysitting waits through dialogs and user aborts, then handles a conflict once per head", async t => {
+  const h = await setup(t);
+  h.state.remote = "";
+  h.state.branch = "";
+  h.state.feedback = false;
+  h.state.mergeStateStatus = "DIRTY";
+  h.start();
+  const poll = async () => {
+    await h.command.handler("watch --babysit https://github.com/acme/other/pull/42", h.context());
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  h.lifecycle.get("ui_prompt_start")?.({});
+  await poll();
+  assert.deepEqual(h.deliveries, []);
+  h.lifecycle.get("ui_prompt_end")?.({});
+  h.lifecycle.get("agent_settled")?.({aborted:true});
+  await poll();
+  assert.deepEqual(h.deliveries, []);
+  h.lifecycle.get("input")?.({source:"interactive"});
+  await poll();
+  await poll();
+  assert.deepEqual(h.deliveries, ["pi-prs-merge-conflict"]);
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.feedback = false;
+  r.state.mergeStateStatus = "DIRTY";
+  r.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(r.deliveries, []);
+});
+
+test("explicit selection refuses unrelated hosts", async (t) => {
   const h = await setup(t);
   h.start();
-  await h.command.handler("watch https://github.com/acme/other/pull/2", h.context());
+  await h.command.handler("watch https://github.example.com/acme/other/pull/2", h.context());
   assert.equal(h.notifications.at(-1)?.type, "error");
   assert.deepEqual(h.deliveries, []);
 });

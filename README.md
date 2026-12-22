@@ -6,11 +6,25 @@ session: footer widgets, review feedback, CI failures, and watching.
 ## 🚀 Installation
 
 ```sh
-pi install npm:pi-prs
+pi install git:github.com/behaghel/pi-prs
 ```
 
 Install [GitHub CLI](https://cli.github.com/) and authenticate it before using
-the extension.
+the extension. This fork needs no other Pi extension, local clone or background
+service to babysit GitHub.com PRs by URL. In a trusted Pi session, try:
+
+```text
+/pr watch --babysit https://github.com/acme/backend/pull/42
+/pr watch --babysit https://github.com/acme/frontend/pull/42
+/pr list
+/pr unwatch https://github.com/acme/frontend/pull/42
+```
+
+Use PRs whose contents may enter this conversation and its model provider.
+Babysitting can start tool-capable turns, including edits, pushes and replies.
+Pi monitors while running and catches up on resume. It does not need to be
+running in either project. Reopening a stopped Pi process requires external
+automation; the extension does not install a daemon.
 
 ## ✨ Usage
 
@@ -45,15 +59,17 @@ doesn't replay historical conversation comments or review summaries.
 /pr unwatch 42
 ```
 
-A number selects a PR on the sole GitHub repository remote. With multiple
-repositories use the full PR URL of a configured remote. Adding a PR keeps
+A number selects a PR on the sole GitHub repository remote. A full GitHub.com
+PR URL selects the exact open PR independently of Git remotes. Other hosts
+still require a configured remote. Adding a PR keeps
 the others. `/pr list` shows review and CI status. With several watches,
 `/pr unwatch` requires a number or URL. Stopping one survives a restart;
 closed or merged PRs stop automatically.
 
 Only the checkout watch drives the footer. A babysitting delegation belongs
 to the session: changing branches or explicitly babysitting another PR keeps
-review and CI turns enabled for that PR. Plain additional watches only notify.
+review and CI turns enabled for that PR. URL babysitting also reports confirmed
+merge conflicts once per head. Plain additional watches only notify.
 Existing saved `--babysit` watches can start turns when you reload. Stop any
 unwanted delegations with `/pr unwatch NUMBER` before upgrading.
 
@@ -101,7 +117,9 @@ The request contains `kind`, `subject`, `key`, `head`, a short untrusted
 `pi-prs` retains the watch and fetches fresh findings on later polls instead
 of sending captured messages. `sessionWatch: true` identifies a babysat PR
 whose head is verified against GitHub rather than the current checkout.
-Without a listener, additional babysat watches still wait for an idle session.
+Without a listener, additional babysat watches still wait for a trusted, idle
+session without queued messages or a dialog. After an aborted turn they wait
+for your next interactive prompt.
 Explicit watch startup (including the initial batch) is not an automatic poll.
 
 ### Babysit review feedback
