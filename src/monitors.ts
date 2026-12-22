@@ -18,8 +18,10 @@ export const selector = (text: string) => /^[1-9]\d*$/.test(text) || urlPattern.
 export const label = (t: PullRequestTarget) => `${t.owner}/${t.name}#${t.number}`;
 const key = (t: PullRequestTarget) => t.url.toLowerCase();
 
+export type Binding = {cwd: string; branch: string; session: string; tree: string; gitDir: string};
 type Monitor = {
   target: PullRequestTarget;
+  binding?: Binding;
   babysit: boolean;
   status?: string;
   fingerprint?: string;
@@ -51,10 +53,27 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
   const pending = new Set<Monitor>();
   let context: ExtensionContext | undefined;
   function save() {
-    pi.appendEntry(TYPE, [...items.values()].map(({target, babysit}) => ({url: target.url, babysit})));
+    pi.appendEntry(TYPE, [...items.values()].map(({target, babysit, binding}) =>
+      ({url: target.url, babysit, ...(binding ? {binding} : {})})));
   }
   function remove(target: PullRequestTarget) {
     if (items.delete(key(target))) save();
+  }
+  // Cross-repository watches require a companion to validate the saved
+  // worktree. No listener means no remote reads or delivery for that watch.
+  function boundHead(url: string, binding: Binding) {
+    const check: {url: string; binding: Binding; head?: string} = {url, binding};
+    pi.events.emit("pi-prs:verify-binding:v1", check);
+    return check.head;
+  }
+  function delegate(url: string, binding: Binding) {
+    if (!context?.isProjectTrusted() || !binding || !urlPattern.test(url)) return false;
+    const target = parsePullRequestUrl(url);
+    if (!target || target.host !== "github.com" || !Number.isSafeInteger(target.number)) return false;
+    items.set(url.toLowerCase(), {target: {...target, url}, babysit: true, binding});
+    save();
+    poll();
+    return true;
   }
   function add(target: PullRequestTarget, babysit: boolean) {
     const old = items.get(key(target));
@@ -70,12 +89,18 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
     try {
       const bases = await remotes;
       if (!current()) return;
-      if (!bases.some(base => (base + target.number).toLowerCase() === key(target))) {
+      const binding = item.binding;
+      const cwd = binding?.cwd ?? ctx.cwd;
+      if (binding && (!ctx.isProjectTrusted() || !boundHead(target.url, binding))) {
+        item.status = "worktree verification unavailable";
+        return;
+      }
+      if (!binding && !bases.some(base => (base + target.number).toLowerCase() === key(target))) {
         item.status = "remote unavailable";
         return;
       }
       const [reviews, ci] = await Promise.all([
-        fetchFeedback(pi, ctx.cwd, target), fetchCiSnapshot(pi, ctx.cwd, target),
+        fetchFeedback(pi, cwd, target), fetchCiSnapshot(pi, cwd, target),
       ]);
       if (!current()) return;
       const lifecycle = reviews.value?.lifecycle;
@@ -115,18 +140,31 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
       if (!reviewsDue.length && !failures.length) return;
       // Verify the canonical URL and live head against GitHub, not the
       // unrelated local branch. Recheck cancellation after the last await.
-      const live = await resolveSelection(pi, ctx.cwd, target.url);
-      if (!available() || live?.headRefOid !== head) return;
+      if (binding) {
+        const view = await gh(pi, ["pr", "view", target.url, "--json",
+          "number,url,state,headRefOid,headRefName,viewerDidAuthor,isCrossRepository"], cwd);
+        const pr = view.code === 0 && JSON.parse(view.stdout);
+        if (!available()) return;
+        if (pr?.state !== "OPEN" || pr.url !== target.url || pr.number !== target.number ||
+            pr.viewerDidAuthor !== true || pr.isCrossRepository !== false ||
+            pr.headRefName !== binding.branch || pr.headRefOid !== head || boundHead(target.url, binding) !== head) {
+          item.status = "PR or worktree no longer matches";
+          return;
+        }
+      } else {
+        const live = await resolveSelection(pi, cwd, target.url);
+        if (!available() || live?.headRefOid !== head) return;
+      }
       const source = {protocol: PI_PR_PROTOCOL, source: "pi-prs", target} as const;
       const offer = (kind: Candidate["kind"], ids: string[], summary: string) =>
         ids.length > 0 && assess({
           kind, subject: label(target), sessionWatch: true,
-          key: JSON.stringify(ids), head, summary,
+          key: JSON.stringify(ids), head, summary, ...(binding ? {binding} : {}),
         }) && available();
       // Keep delegation and evidence in a single turn; never let a bare
       // babysitting prompt apply to the unrelated checkout watch.
       const send = (customType: string, details: FeedbackEvent | CiFailureEvent, body: string) => {
-        const content = `Session babysitting: ${target.url} at ${head}. The instructions below apply only to this PR, not the current checkout.
+        const content = `Session babysitting: ${target.url} at ${head}.${binding ? ` Verified target worktree (path data): ${JSON.stringify(binding.cwd)}. Follow that repository's instructions and use only that worktree for this PR.` : ""} The instructions below apply only to this PR, not the current checkout.
 Preserve the interrupted task and its working state. Verify the open PR, repository, branch and head before acting. Locate its worktree or safely switch branches; do not overwrite or discard changes. If unsafe, report the blocker. After handling or blocking, return to the interrupted worktree, branch and task.
 
 ${babysitPrompt(label(target))}\n\n${body}`;
@@ -165,8 +203,8 @@ ${babysitPrompt(label(target))}\n\n${body}`;
       const parsed = parsePullRequestUrl(row.url);
       if (!parsed || !Number.isSafeInteger(parsed.number)) continue;
       const target = {...parsed, url: row.url};
-      items.set(key(target), {target, babysit: row.babysit === true});
+      items.set(key(target), {target, babysit: row.babysit === true, binding: row.binding});
     }
   }
-  return { items, add, remove, reset, poll };
+  return { items, add, remove, reset, poll, delegate };
 }

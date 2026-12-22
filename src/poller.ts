@@ -63,6 +63,7 @@ export interface Candidate {
   head: string;
   branch?: string;
   sessionWatch?: boolean;
+  binding?: import("./monitors.ts").Binding;
 }
 
 export interface PollerOptions {

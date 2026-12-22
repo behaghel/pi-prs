@@ -18,7 +18,7 @@ import {
   formatCiFailureMessage,
   registerCiFailureRenderer,
 } from "./ci-message.ts";
-import { label, monitors, resolveSelection, selector } from "./monitors.ts";
+import { type Binding, label, monitors, resolveSelection, selector } from "./monitors.ts";
 import { currentBranch, discoverPullRequest, parseWatchExpectation } from "./discovery.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
@@ -49,6 +49,11 @@ export default async function (pi: ExtensionAPI) {
     return request.allowed !== false;
   };
   const deferred = monitors(pi, allow);
+  const stopDelegation = pi.events.on("pi-prs:delegate:v1", raw => {
+    const request = raw as {url: string; binding: Binding; accepted?: boolean};
+    if (!sessionActive || typeof request?.url !== "string") return;
+    request.accepted = deferred.delegate(request.url, request.binding);
+  });
   let babysitting = false;
   let revision = 0;
 
@@ -275,6 +280,7 @@ export default async function (pi: ExtensionAPI) {
     poller.stop();
     footer.clear();
     footer.dispose();
+    stopDelegation();
     stopFeedbackListener();
     stopCiListener();
   });

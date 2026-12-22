@@ -92,6 +92,10 @@ Stop watching:
 This stops both review and CI feedback; footer updates continue. Watching also
 stops automatically when the pull request closes or merges.
 
+### Explicit cross-repository delegation
+
+A compatible companion can confirm a specific PR, checkout and revision with the user and register it through `pi-prs:delegate:v1`. The companion must verify the saved session and worktree on `pi-prs:verify-binding:v1` before each poll. Without it, that watch remains inactive. The PR must still be open, authored by the current viewer, non-fork and on the verified branch and HEAD before delivery. Updates on that branch are supported. Plain `/pr watch` cannot adopt an unrelated repository. Stop a delegation with `/pr unwatch` and its full PR URL.
+
 ### Optional availability check
 
 A companion extension can listen on `pi:availability:v1` and synchronously

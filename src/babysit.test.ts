@@ -145,6 +145,9 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         );
       }
       if (name === "gh" && args[0] === "pr" && args[1] === "view") {
+        if (args.includes("number,url,state,headRefOid,headRefName,viewerDidAuthor,isCrossRepository")) {
+          return response({...metadata(), url: args[2], number: 1279, headRefName: "topic", viewerDidAuthor: true, isCrossRepository: false});
+        }
         if (args[2]?.startsWith("https://") && args.includes("number,url,state,headRefOid")) {
           return response({ ...metadata(), number: Number(args[2].split("/").at(-1)), url: args[2] });
         }
@@ -335,6 +338,31 @@ test("unwatch while a deferred review is in flight suppresses its notification",
   await new Promise(resolve => setImmediate(resolve));
   assert.match(h.notifications.at(-1)!.text, /Stopped watching/);
   assert.deepEqual(h.deliveries, []);
+});
+
+test("explicit cross-repo delegation persists, fails closed without verification and stops by URL", async (t) => {
+  const h = await setup(t);
+  h.start();
+  const url = "https://github.com/acme/other/pull/1279";
+  const binding = {cwd: "/other project", branch: "topic", tree: "1", gitDir: "2", session: "saved"};
+  const request = {url, binding, accepted: false};
+  h.pi.events.emit("pi-prs:delegate:v1", request);
+  assert.equal(request.accepted, true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(h.deliveries, []);
+  assert.ok(!h.execCalls.some(call => call.includes("/pull/1279")));
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.pi.events.on("pi-prs:verify-binding:v1", raw => {
+    const check = raw as {url: string; binding: unknown; head?: string};
+    if (check.url === url && JSON.stringify(check.binding) === JSON.stringify(binding)) check.head = "a".repeat(40);
+  });
+  r.start();
+  await waitUntil(() => r.customMessages.length === 1);
+  assert.match(String(r.customMessages[0][0].content), /other project/);
+  await r.command.handler(`unwatch ${url}`, r.context());
+  await r.command.handler("list", r.context());
+  assert.match(r.notifications.at(-1)!.text, /No pull request/);
 });
 
 test("explicit selection refuses foreign repositories", async (t) => {
