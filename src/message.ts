@@ -10,7 +10,8 @@ import {
   shortCommit,
 } from "./format.ts";
 
-export const FEEDBACK_MESSAGE_TYPE = "pi-prs-review-feedback";
+import { FEEDBACK_MESSAGE_TYPE } from "./api.ts";
+export { FEEDBACK_MESSAGE_TYPE };
 
 export function registerFeedbackRenderer(pi: ExtensionAPI): void {
   pi.registerMessageRenderer<FeedbackEvent>(

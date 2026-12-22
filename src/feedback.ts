@@ -5,7 +5,7 @@ import type {
   PullRequestTarget,
   ReviewFeedback,
 } from "./api.ts";
-import { gh, isAuthFailure } from "./exec.ts";
+import { gh, isAuthFailure, type Executor } from "./exec.ts";
 import { parseLifecycle } from "./discovery.ts";
 import { reviewContentFrom } from "./markdown.ts";
 
@@ -336,7 +336,7 @@ export async function fetchThreadCount(
 }
 
 export async function fetchFeedback(
-  pi: ExtensionAPI,
+  pi: Executor,
   cwd: string,
   target: PullRequestTarget,
 ): Promise<FetchOutcome<FeedbackSnapshot>> {

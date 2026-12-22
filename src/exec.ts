@@ -1,4 +1,6 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+export interface Executor {
+  exec(command: string, args: string[], options: {cwd: string; timeout: number}): Promise<ExecResult>;
+}
 
 export interface ExecResult {
   code: number;
@@ -12,7 +14,7 @@ export const GITHUB_TIMEOUT_MS = 10_000;
 const GIT_NO_OPTIONAL_LOCKS_ARG = "--no-optional-locks";
 
 export async function exec(
-  pi: ExtensionAPI,
+  pi: Executor,
   command: string,
   args: string[],
   cwd: string,
@@ -35,7 +37,7 @@ export async function exec(
 }
 
 export async function git(
-  pi: ExtensionAPI,
+  pi: Executor,
   args: string[],
   cwd: string,
 ): Promise<string> {
@@ -50,7 +52,7 @@ export async function git(
 }
 
 export async function gh(
-  pi: ExtensionAPI,
+  pi: Executor,
   args: string[],
   cwd: string,
 ): Promise<ExecResult> {

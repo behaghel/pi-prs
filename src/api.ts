@@ -8,6 +8,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
  * bus instead of shelling out to `gh` themselves.
  */
 export const PI_PR_PROTOCOL = 1 as const;
+export const FEEDBACK_MESSAGE_TYPE = "pi-prs-review-feedback";
+export const CI_FAILURE_MESSAGE_TYPE = "pi-prs-ci-failure";
 export const PI_PR_STATE_CHANNEL = "pi-prs:state";
 export const PI_PR_FEEDBACK_CHANNEL = "pi-prs:feedback";
 export const PI_PR_CI_FAILURE_CHANNEL = "pi-prs:ci-failure";
