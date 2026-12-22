@@ -71,6 +71,11 @@ export default async function (pi: ExtensionAPI) {
 
   const poller = createPoller({
     pi, allow,
+    // Hand off before the primary watch is cleared. The session monitor
+    // persists the pending decision and independently verifies the merge.
+    onMerged: () => {
+      if (sessionActive && savedTarget && babysitting) deferred.add(savedTarget, true);
+    },
     onDetach: () => {
       if (sessionActive && savedTarget) deferred.add(savedTarget, babysitting);
     },

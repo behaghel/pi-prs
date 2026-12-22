@@ -56,7 +56,7 @@ export interface ResumeWatch {
 }
 
 export interface Candidate {
-  kind: "review" | "ci" | "conflict" | "creation";
+  kind: "review" | "ci" | "conflict" | "creation" | "merged";
   subject: string;
   key: string;
   summary: string;
@@ -77,6 +77,7 @@ export interface PollerOptions {
   onWatchChange?: (target: PullRequestTarget | undefined) => void;
   /** The checkout moved away; keep observing this PR without starting turns. */
   onDetach?: () => void;
+  onMerged?: () => void;
   timers?: PollerTimer;
 }
 
@@ -323,6 +324,7 @@ export function createPoller(options: PollerOptions): Poller {
           nextPullRequest.lifecycle !== "open")
       ) {
         if (!samePullRequest(restore.target, nextPullRequest.target)) options.onDetach?.();
+        else if (nextPullRequest.lifecycle === "merged") options.onMerged?.();
         const token = endWatch();
         if (!active || generation !== token) return;
       }
@@ -350,6 +352,7 @@ export function createPoller(options: PollerOptions): Poller {
         if (!active || generation !== token) return;
       }
       if (watching && discovered.lifecycle !== "open") {
+        if (discovered.lifecycle === "merged") options.onMerged?.();
         const token = endWatch();
         if (!active || generation !== token) return;
       }
@@ -444,6 +447,7 @@ export function createPoller(options: PollerOptions): Poller {
       if (!active || generation !== token) return;
       // Watching a pull request ends when the pull request does.
       if (watching && discovered.lifecycle !== "open") {
+        if (discovered.lifecycle === "merged") options.onMerged?.();
         const endedToken = endWatch();
         if (!active || generation !== endedToken) return;
         publish(nextHealth);
