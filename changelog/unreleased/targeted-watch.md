@@ -12,6 +12,6 @@ Babysitting now follows the session across branches. Existing additional babysat
 
 Watch a full GitHub.com PR URL from any directory without a companion extension or checkout. Session watches detect confirmed conflicts and wait through dialogs and user aborts. Use the full URL to stop a watch when numbers overlap.
 
-After `gh pr create`, Pi suggests a watch. Use `/pr auto on` to babysit verified creations in this session, including explicit `--repo OWNER/REPO --head BRANCH` targets. `/pr auto off` silences offers without cancelling watches.
+After a verified `gh pr create`, including explicit `--repo OWNER/REPO --head BRANCH` targets, Pi asks whether to babysit. Choose Yes or No for this PR, Always or Never across Pi sessions, or Escape to skip. `/pr auto reset` restores the prompt. Explicit session settings still take precedence.
 
 A verified merge of a babysat PR now triggers one final turn to reassess existing commitments. Pending reassessments survive resume and can be cancelled with `/pr unwatch URL`. Plain watches and unmerged closures do not trigger this turn.

@@ -40,6 +40,7 @@ function modelText(context: ModelContext) {
 }
 
 interface SetupOptions {
+  select?: (title: string, choices: string[]) => Promise<string | undefined>;
   persist?: boolean;
   outsideGit?: boolean;
   sessionFile?: string;
@@ -128,6 +129,7 @@ async function setup(
   const state = {
     // Existing delivery tests start with a silent poll; resumed boots discover a PR.
     branch: options.branch ?? "",
+    published: false,
     batch: options.batch ?? 1,
     number: options.number ?? 1,
     feedbackBatches: options.feedbackBatches,
@@ -153,6 +155,10 @@ async function setup(
     }
     if (name === "gh" && args[0] === "api") {
       const query = args.find((arg) => arg.startsWith("query=")) ?? "";
+      if (query.includes("viewerDidAuthor")) {
+        const nodes = state.published ? [{...metadata(), viewerDidAuthor:true, isCrossRepository:false, headRefName:"topic"}] : [];
+        return response({data:{repository:{pullRequests:{nodes}}}});
+      }
       if (query.includes("headRefName"))
         return response({ data: { repository: { open: { nodes: [metadata()] } } } });
       if (query.includes("body")) await state.beforeFeedback?.();
@@ -253,7 +259,8 @@ async function setup(
   const notices: string[] = [];
   await session.bindExtensions({
     onError: (error) => { errors.push(error); },
-    uiContext: { notify: (text: string) => { notices.push(text); } } as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
+    ...(options.select ? {mode: "tui" as const} : {}),
+    uiContext: { select: options.select, notify: (text: string) => { notices.push(text); } } as import("@earendil-works/pi-coding-agent").ExtensionUIContext,
   });
   await initialPoll.promise;
   if (!restored) {
@@ -302,6 +309,28 @@ function assertCustomDelivery(h: Awaited<ReturnType<typeof setup>>) {
   for (const [, options] of h.calls)
     assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: true });
 }
+
+test("real SDK: Yes enrolls a verified external creation at settle without another model call", async t => {
+  const questions: string[] = [];
+  const h = await setup(t, "one-at-a-time", {
+    outsideGit:true, number:42, feedbackBatches:[], ciBatches:[],
+    select: async (title, choices) => { questions.push(title); return choices[0]; },
+  });
+  await h.session.prompt("/pr auto offer");
+  const runner = h.session.extensionRunner;
+  const event = {toolCallId:"create", toolName:"bash" as const, input:{command:"gh pr create --repo acme/repo --head topic"}};
+  await runner.emitToolCall({...event, type:"tool_call"});
+  h.state.published = true;
+  await runner.emitToolResult({...event, type:"tool_result", isError:false, details:undefined,
+    content:[{type:"text",text:"https://github.com/acme/repo/pull/42"}]});
+  assert.deepEqual(questions, []);
+  await runner.emit({type:"agent_settled",aborted:false});
+  assert.equal(questions.length, 1);
+  assert.match(questions[0]!, /Babysit acme\/repo#42/);
+  await h.session.prompt("/pr list");
+  assert.match(h.notices.at(-1)!, /repo#42 · babysit/);
+  assert.deepEqual(h.contexts, []);
+});
 
 for (const mode of ["one-at-a-time", "all"] as const) {
   test(`real SDK: busy babysitting bypasses async input and preserves already queued user follow-ups (${mode})`, { timeout: 10000 }, async (t) => {

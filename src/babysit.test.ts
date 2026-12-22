@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import {
   SessionManager,
@@ -506,7 +509,55 @@ test("cancellation when watching is published skips the prompt and initial feedb
   assert.deepEqual(deliveries, []);
 });
 
-test("standalone creation offers by default, persists opt-in and enrolls two verified PRs at settle", async t => {
+for (const answer of ["Yes", "Always", "No", "Never", undefined]) {
+  test(`verified creation: ${answer ?? "Escape"} applies at the right scope`, async t => {
+    const home = mkdtempSync(join(tmpdir(), "pi-prs-choice-"));
+    const old = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = home;
+    t.after(() => {
+      if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = old;
+      rmSync(home, {recursive:true, force:true});
+    });
+    const prompts: string[] = [];
+    const run = async (choice?: string, setting?: string, moveHead = false) => {
+      const h = await setup(t);
+      h.state.feedback = false;
+      const ctx = h.context();
+      Object.assign(ctx, {hasUI:true});
+      ctx.ui.select = async (title, items) => {
+        prompts.push(title);
+        assert.match(title, /acme\/other#42/);
+        assert.deepEqual(items.map(item => item.split(" ")[0]), ["Yes", "Always", "No", "Never"]);
+        if (moveHead) h.state.ciHead = "b".repeat(40);
+        return items.find(item => item.split(" ")[0] === choice);
+      };
+      h.lifecycle.get("session_start")!({},ctx);
+      if (setting) await h.command.handler(`auto ${setting}`, ctx);
+      const event = {toolCallId:"id",toolName:"bash",input:{command:"gh pr create --repo acme/other --head topic"}};
+      await h.lifecycle.get("tool_call")!(event,ctx);
+      h.state.created = "https://github.com/acme/other/pull/42";
+      await h.lifecycle.get("tool_result")!({...event,content:[{type:"text",text:h.state.created}]},ctx);
+      await h.lifecycle.get("agent_settled")!({aborted:false},ctx);
+      await h.command.handler("list",ctx);
+      return h.notifications.at(-1)!.text.includes("other#42 · babysit");
+    };
+    assert.equal(await run(answer), answer === "Yes" || answer === "Always");
+    assert.equal(prompts.length, 1);
+    assert.equal(await run(), answer === "Always");
+    const count = answer === "Always" || answer === "Never" ? 1 : 2;
+    assert.equal(prompts.length, count);
+    assert.equal(await run(undefined, "off"), false);
+    assert.equal(await run(undefined, "on"), true);
+    assert.equal(prompts.length, count);
+    assert.equal(await run("Yes", "reset", true), false, "changed head must not enroll");
+    assert.equal(prompts.length, count + 1);
+    assert.equal(await run(), false);
+    assert.equal(prompts.length, count + 2);
+  });
+}
+
+test("standalone creation falls back without UI, persists opt-in and enrolls two verified PRs at settle", async t => {
   const h = await setup(t);
   h.start();
   const url = "https://github.com/acme/repo/pull/1";
@@ -519,6 +570,7 @@ test("standalone creation offers by default, persists opt-in and enrolls two ver
     await h.lifecycle.get("tool_result")!({...event,content:[{type:"text",text:pr}]},h.context());
   };
   const settle = () => h.lifecycle.get("agent_settled")!({aborted:false},h.context());
+  await h.command.handler("auto offer",h.context());
   await create("offer","gh pr create",url);
   await settle();
   assert.match(h.notifications.at(-1)!.text,/\/pr watch --babysit https:/);
@@ -569,7 +621,7 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
   const { command, context, notifications, messages, execCalls } = await setup(t);
   const complete = command.getArgumentCompletions!;
   assert.deepEqual((await complete(""))?.map((item) => item.value), [
-    "watch", "watch --babysit", "unwatch", "list", "auto offer", "auto on", "auto off",
+    "watch", "watch --babysit", "unwatch", "list", "auto offer", "auto on", "auto off", "auto reset",
   ]);
   for (const prefix of ["watch ", "watch --b"]) {
     assert.deepEqual((await complete(prefix))?.map((item) => item.value), [
@@ -595,9 +647,9 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
   await command.handler("", context());
   for (const args of invalid) await command.handler(args, context());
   assert.deepEqual(notifications, [
-    { text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]", type: "info" },
+    { text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off|reset]", type: "info" },
     ...invalid.map(() => ({
-      text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]", type: "warning",
+      text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off|reset]", type: "warning",
     })),
   ]);
   assert.deepEqual(messages, []);
