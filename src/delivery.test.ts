@@ -43,6 +43,7 @@ interface SetupOptions {
   select?: (title: string, choices: string[]) => Promise<string | undefined>;
   persist?: boolean;
   outsideGit?: boolean;
+  conflicting?: boolean;
   sessionFile?: string;
   sessionManager?: SessionManager;
   branch?: string;
@@ -144,12 +145,15 @@ async function setup(
   const metadata = () => ({
     number: state.number, url: url(), state: "OPEN", headRefOid: state.batch.toString(16).padStart(40, "0"),
     headRepositoryOwner: { login: "acme" },
+    mergeStateStatus: options.conflicting ? "DIRTY" : "CLEAN",
   });
   const exec: ExtensionAPI["exec"] = async (name, args) => {
     if (name === "git") {
       if (options.outsideGit) return { ...response(""), code: 128, stderr: "not a git repository" };
       if (args.includes("symbolic-ref")) return response(state.branch);
+      if (args.includes("rev-parse") && args.at(-1) === "HEAD") return response(metadata().headRefOid);
       if (args.includes("rev-parse")) return response("origin/feature");
+      if (args.includes("remote.origin.url")) return response("https://github.com/acme/repo.git");
       if (args.includes("config"))
         return response("remote.origin.url https://github.com/acme/repo.git");
     }
@@ -397,6 +401,17 @@ test("real SDK: a commit URL constrains initial delegation, not subsequent revis
   ]);
   await resumed.session.prompt("/pr unwatch");
   assert.deepEqual(watchEntries(resumed).at(-1), { version: 1, target: null });
+});
+
+test("real SDK: standalone checkout conflict starts one scoped turn after delegation", { timeout: 10000 }, async t => {
+  const h = await setup(t, "one-at-a-time", {conflicting:true, feedbackBatches:[], ciBatches:[]});
+  await h.session.prompt("/pr watch --babysit");
+  await h.session.waitForIdle();
+  await new Promise(resolve => setImmediate(resolve));
+  await h.session.waitForIdle();
+  assert.deepEqual(h.calls.map(([m]) => m.customType), [BABYSIT_MESSAGE_TYPE, "pr-merge-conflict"]);
+  assert.equal(h.contexts.length, 2);
+  assert.ok(modelText(h.contexts[1]!).some(text => text.includes("Merge conflict · acme/repo#1")));
 });
 
 test("real SDK: idle babysitting starts with instructions and delivers each feedback message once", { timeout: 10000 }, async (t) => {

@@ -125,6 +125,13 @@ Only the checkout watch drives the footer. A babysitting delegation belongs
 to the session: changing branches or explicitly babysitting another PR keeps
 review and CI turns enabled for that PR. URL babysitting also reports confirmed
 merge conflicts once per head. Plain additional watches only notify.
+
+A babysat checkout watch also handles conflicts without any companion. Before
+starting a turn, Pi confirms the open PR is still conflicting and verifies the
+local origin, branch and HEAD against that watch. A hold, user interruption,
+changed checkout or unwatch prevents delivery. The watch retains the previous
+host's conflict receipts on upgrade. Hosts should skip their own conflict
+handler when a `pi-prs:state` event advertises `checkoutConflicts: true`.
 Existing saved `--babysit` watches can start turns when you reload. Stop any
 unwanted delegations with `/pr unwatch NUMBER` before upgrading.
 

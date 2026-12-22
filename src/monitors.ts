@@ -134,7 +134,8 @@ Reassess only existing commitments for this PR. Respect later instructions, hold
         const entries = ctx.sessionManager.getBranch();
         const past = deliveredFor(entries, target);
         for (const entry of entries) {
-          if (entry.type !== "custom_message" || entry.customType !== CONFLICT) continue;
+          if (entry.type !== "custom_message" ||
+              (entry.customType !== CONFLICT && entry.customType !== "pr-merge-conflict")) continue;
           const detail = entry.details as {url?: string; head?: string} | undefined;
           if (detail?.url === target.url) item.conflictHead = detail.head;
         }
