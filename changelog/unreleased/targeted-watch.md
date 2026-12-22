@@ -17,3 +17,5 @@ After a verified `gh pr create`, including explicit `--repo OWNER/REPO --head BR
 Babysat checkout watches now handle confirmed merge conflicts without a companion extension. Pi verifies the current PR, origin, branch and head and respects holds and existing conflict receipts.
 
 A verified merge of a babysat PR now triggers one final turn to reassess existing commitments. Pending reassessments survive resume and can be cancelled with `/pr unwatch URL`. Plain watches and unmerged closures do not trigger this turn.
+
+An optional launcher can now use `src/attention.ts` to capture a session's babysat watches and decide whether to resume it, including for cross-repository feedback, conflicts and merges. No daemon is installed.

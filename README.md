@@ -26,6 +26,27 @@ Pi monitors while running and catches up on resume. It does not need to be
 running in either project. Reopening a stopped Pi process requires external
 automation; the extension does not install a daemon.
 
+### Optional background resumption
+
+An external launcher can import `src/attention.ts` with Node 24, without
+loading Pi, a model, or a terminal UI. This is a read-only interface, not a
+scheduler. With `attentionProtocol === 1`:
+
+1. On a trusted normal quit, check holds and capture the active session branch
+   with `captureAttention(entries, checkout)`. The optional checkout supplies
+   `repository` (lowercase `owner/repo`), `branch`, `head` and the URL of the
+   active checkout watch (`url`). Without it only independently verified
+   GitHub.com watches qualify. Store the returned opaque JSON privately with
+   the session identity. `undefined` means no PR wake is needed.
+2. Call `await checkAttention(ticket, cwd)` once per scheduled check with
+   authenticated `gh`. `ready` means at least one babysat PR has unseen
+   unresolved external feedback, failed CI, a new conflict or a merge.
+   `waiting` and `retry` retain the ticket; `closed` retires only its PR part.
+3. Before resuming once, recheck session identity, checkout, occupancy and
+   cancellation. The launcher owns these guards and any separate deployment
+   waits. Never pass review text to a shell. The resumed extension checks
+   GitHub again; checking a ticket does not consume any delivery.
+
 ### When Pi creates a PR
 
 After a verified creation, a trusted interactive session asks **Babysit OWNER/REPO#NUMBER?**

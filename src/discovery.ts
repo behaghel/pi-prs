@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { Executor } from "./exec.ts";
 import type {
   PullRequestLifecycle,
   PullRequestMergeState,
@@ -369,7 +369,7 @@ export function parsePullRequestView(
 }
 
 export async function currentBranch(
-  pi: ExtensionAPI,
+  pi: Executor,
   cwd: string,
 ): Promise<string> {
   const head = await git(pi, ["symbolic-ref", "--quiet", "--short", "HEAD"], cwd);
@@ -378,7 +378,7 @@ export async function currentBranch(
 
 /** Resolve the pull request for `branch`, preferring the upstream repository. */
 export async function discoverPullRequest(
-  pi: ExtensionAPI,
+  pi: Executor,
   cwd: string,
   branch: string,
 ): Promise<DiscoveryResult> {
