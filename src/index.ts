@@ -18,7 +18,7 @@ import {
   formatCiFailureMessage,
   registerCiFailureRenderer,
 } from "./ci-message.ts";
-import { type Binding, label, monitors, resolveSelection, selector } from "./monitors.ts";
+import { explicitUrl, label, monitors, resolveSelection, selector } from "./monitors.ts";
 import { currentBranch, discoverPullRequest, parseWatchExpectation } from "./discovery.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
@@ -41,19 +41,21 @@ export default async function (pi: ExtensionAPI) {
   let savedTarget: PullRequestTarget | undefined;
 
   const footer = createFooterPublisher(pi);
+  let interrupted = false;
+  let prompting = false;
+  pi.on("ui_prompt_start", () => { prompting = true; });
+  pi.on("ui_prompt_end", () => { prompting = false; });
+  pi.on("agent_settled", event => { if (event.aborted) interrupted = true; });
+  pi.on("input", event => { if (event.source === "interactive") interrupted = false; });
   // Optional synchronous veto. The host can assess relevance out of band;
   // the next poll must still find the event and validate its own watch.
   const allow = (candidate: Candidate) => {
+    if (prompting || interrupted) return false;
     const request: Candidate & {allowed?: boolean} = {...candidate};
     pi.events.emit("pi:availability:v1", request);
     return request.allowed !== false;
   };
   const deferred = monitors(pi, allow);
-  const stopDelegation = pi.events.on("pi-prs:delegate:v1", raw => {
-    const request = raw as {url: string; binding: Binding; accepted?: boolean};
-    if (!sessionActive || typeof request?.url !== "string") return;
-    request.accepted = deferred.delegate(request.url, request.binding);
-  });
   let babysitting = false;
   let revision = 0;
 
@@ -206,21 +208,30 @@ export default async function (pi: ExtensionAPI) {
         const selected = await resolveSelection(pi, ctx.cwd, url);
         if (token !== revision) return;
         if (!selected) {
-          ctx.ui.notify("Cannot verify an open PR on a checkout remote. Use its full PR URL for multiple remotes.", "error");
+          ctx.ui.notify("Cannot verify an open PR. Check GitHub access or use its full GitHub.com URL.", "error");
           return;
         }
-        const branch = await currentBranch(pi, ctx.cwd);
-        if (token !== revision) return;
-        const current = await discoverPullRequest(pi, ctx.cwd, branch);
-        if (token !== revision) return;
-        if (!current.pullRequest || !samePullRequest(current.pullRequest.target, selected.target)) {
-          if (savedTarget && samePullRequest(savedTarget, selected.target)) {
+        // A full URL is a session target, not a hint for branch discovery.
+        // Keep a pre-existing checkout watch on its original delivery path.
+        const independent = explicitUrl(url);
+        const active = savedTarget && samePullRequest(savedTarget, selected.target);
+        let checkout = false;
+        if (!independent || active) {
+          const branch = await currentBranch(pi, ctx.cwd);
+          if (token !== revision) return;
+          const current = await discoverPullRequest(pi, ctx.cwd, branch);
+          if (token !== revision) return;
+          checkout = !!current.pullRequest && samePullRequest(current.pullRequest.target, selected.target);
+        }
+        if (!checkout) {
+          if (active) {
             ctx.ui.notify("Already watching this PR; checkout verification pending", "info");
             return;
           }
-          deferred.add(selected.target, babysit);
+          deferred.add(selected.target, babysit, independent);
           deferred.poll();
-          ctx.ui.notify(`Watching ${label(selected.target)}; ${babysit ? "session babysitting" : "notifications only"}`, "info");
+          const mode = deferred.items.get(selected.target.url.toLowerCase())?.babysit ? "session babysitting" : "notifications only";
+          ctx.ui.notify(`Watching ${label(selected.target)}; ${mode}`, "info");
           return;
         }
         expected = selected;
@@ -261,6 +272,7 @@ export default async function (pi: ExtensionAPI) {
     // active branch on reattachment and tree navigation, without a babysit prompt.
     poller.stop();
     ++revision;
+    interrupted = prompting = false;
     deferred.reset(ctx);
     const entries = ctx.sessionManager.getBranch();
     const resume = restoreWatch(entries);
@@ -280,7 +292,6 @@ export default async function (pi: ExtensionAPI) {
     poller.stop();
     footer.clear();
     footer.dispose();
-    stopDelegation();
     stopFeedbackListener();
     stopCiListener();
   });

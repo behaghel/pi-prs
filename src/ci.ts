@@ -46,6 +46,7 @@ function selectStatus(
 export interface CiSnapshot {
   headRefOid: string;
   open: boolean;
+  conflicting?: boolean;
   status?: PullRequestCiStatus;
   failures: CiFailure[];
 }
@@ -176,6 +177,7 @@ export function parseCiSnapshot(
     return {
       headRefOid: parsed.headRefOid,
       open: parsed.state === "OPEN",
+      ...(parsed.mergeStateStatus === "DIRTY" ? { conflicting: true } : {}),
       status: selectStatus(checks, pullRequestUrl),
       failures,
     };
@@ -188,10 +190,11 @@ export async function fetchCiSnapshot(
   pi: ExtensionAPI,
   cwd: string,
   target: PullRequestTarget,
+  includeMergeState = false,
 ): Promise<FetchOutcome<CiSnapshot>> {
   const result = await gh(
     pi,
-    ["pr", "view", target.url, "--json", "headRefOid,state,statusCheckRollup"],
+    ["pr", "view", target.url, "--json", `headRefOid,state,statusCheckRollup${includeMergeState ? ",mergeStateStatus" : ""}`],
     cwd,
   );
   return {

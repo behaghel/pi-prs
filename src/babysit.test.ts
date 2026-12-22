@@ -33,6 +33,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     feedback: boolean;
     ciFailure: boolean;
     ciHead?: string;
+    mergeStateStatus?: string;
     beforeFeedback?: () => Promise<void>;
     beforeHeadCheck?: () => Promise<void>;
     remote?: string;
@@ -57,6 +58,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     state: state.lifecycle,
     headRefOid: "a".repeat(40),
     headRepositoryOwner: { login: "acme" },
+    mergeStateStatus: state.mergeStateStatus,
   });
   const pi = {
     events: {
@@ -145,13 +147,10 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
         );
       }
       if (name === "gh" && args[0] === "pr" && args[1] === "view") {
-        if (args.includes("number,url,state,headRefOid,headRefName,viewerDidAuthor,isCrossRepository")) {
-          return response({...metadata(), url: args[2], number: 1279, headRefName: "topic", viewerDidAuthor: true, isCrossRepository: false});
-        }
-        if (args[2]?.startsWith("https://") && args.includes("number,url,state,headRefOid")) {
+        if (args[2]?.startsWith("https://") && args.some(arg => arg.startsWith("number,url,state,headRefOid"))) {
           return response({ ...metadata(), number: Number(args[2].split("/").at(-1)), url: args[2] });
         }
-        if (args.includes("headRefOid,state,statusCheckRollup")) {
+        if (args.some(arg => arg.startsWith("headRefOid,state,statusCheckRollup"))) {
           return response({
             ...metadata(),
             headRefOid: state.ciHead ?? metadata().headRefOid,
@@ -340,35 +339,41 @@ test("unwatch while a deferred review is in flight suppresses its notification",
   assert.deepEqual(h.deliveries, []);
 });
 
-test("explicit cross-repo delegation persists, fails closed without verification and stops by URL", async (t) => {
+test("URL babysitting waits through dialogs and user aborts, then handles a conflict once per head", async t => {
   const h = await setup(t);
+  h.state.remote = "";
+  h.state.branch = "";
+  h.state.feedback = false;
+  h.state.mergeStateStatus = "DIRTY";
   h.start();
-  const url = "https://github.com/acme/other/pull/1279";
-  const binding = {cwd: "/other project", branch: "topic", tree: "1", gitDir: "2", session: "saved"};
-  const request = {url, binding, accepted: false};
-  h.pi.events.emit("pi-prs:delegate:v1", request);
-  assert.equal(request.accepted, true);
-  await new Promise(resolve => setImmediate(resolve));
+  const poll = async () => {
+    await h.command.handler("watch --babysit https://github.com/acme/other/pull/42", h.context());
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  h.lifecycle.get("ui_prompt_start")?.({});
+  await poll();
   assert.deepEqual(h.deliveries, []);
-  assert.ok(!h.execCalls.some(call => call.includes("/pull/1279")));
+  h.lifecycle.get("ui_prompt_end")?.({});
+  h.lifecycle.get("agent_settled")?.({aborted:true});
+  await poll();
+  assert.deepEqual(h.deliveries, []);
+  h.lifecycle.get("input")?.({source:"interactive"});
+  await poll();
+  await poll();
+  assert.deepEqual(h.deliveries, ["pi-prs-merge-conflict"]);
   h.lifecycle.get("session_shutdown")!({});
   const r = await setup(t, h.sessionManager);
-  r.pi.events.on("pi-prs:verify-binding:v1", raw => {
-    const check = raw as {url: string; binding: unknown; head?: string};
-    if (check.url === url && JSON.stringify(check.binding) === JSON.stringify(binding)) check.head = "a".repeat(40);
-  });
+  r.state.feedback = false;
+  r.state.mergeStateStatus = "DIRTY";
   r.start();
-  await waitUntil(() => r.customMessages.length === 1);
-  assert.match(String(r.customMessages[0][0].content), /other project/);
-  await r.command.handler(`unwatch ${url}`, r.context());
-  await r.command.handler("list", r.context());
-  assert.match(r.notifications.at(-1)!.text, /No pull request/);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(r.deliveries, []);
 });
 
-test("explicit selection refuses foreign repositories", async (t) => {
+test("explicit selection refuses unrelated hosts", async (t) => {
   const h = await setup(t);
   h.start();
-  await h.command.handler("watch https://github.com/acme/other/pull/2", h.context());
+  await h.command.handler("watch https://github.example.com/acme/other/pull/2", h.context());
   assert.equal(h.notifications.at(-1)?.type, "error");
   assert.deepEqual(h.deliveries, []);
 });

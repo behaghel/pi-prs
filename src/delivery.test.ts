@@ -41,6 +41,7 @@ function modelText(context: ModelContext) {
 
 interface SetupOptions {
   persist?: boolean;
+  outsideGit?: boolean;
   sessionFile?: string;
   sessionManager?: SessionManager;
   branch?: string;
@@ -144,6 +145,7 @@ async function setup(
   });
   const exec: ExtensionAPI["exec"] = async (name, args) => {
     if (name === "git") {
+      if (options.outsideGit) return { ...response(""), code: 128, stderr: "not a git repository" };
       if (args.includes("symbolic-ref")) return response(state.branch);
       if (args.includes("rev-parse")) return response("origin/feature");
       if (args.includes("config"))
@@ -174,6 +176,7 @@ async function setup(
     if (name === "gh" && args[0] === "pr" && args[1] === "view") {
       return response({
         ...metadata(),
+        ...(options.outsideGit ? { url: args[2], number: 42 } : {}),
         statusCheckRollup: (state.ciBatches ?? [state.batch]).map((batch) => ({
           __typename: "CheckRun", name: `failed-check-${batch}`,
           status: "COMPLETED", conclusion: "FAILURE",
@@ -599,6 +602,36 @@ test("real SDK: unchanged saved watch resumes silently, but explicit babysitting
   assert.equal(texts.filter((text) => text.includes("Review finding 1:")).length, 1);
   assert.equal(texts.filter((text) => text.includes("Review finding 2:")).length, 1);
   await resumed.close();
+});
+
+test("standalone SDK: full URLs work without Git, survive disk restart and unwatch independently", { timeout: 10000 }, async t => {
+  const options = { outsideGit: true, ciBatches: [], branch: "" };
+  const h = await setup(t, "one-at-a-time", {...options, persist: true});
+  const backend = "https://github.com/acme/backend/pull/42";
+  const frontend = "https://github.com/acme/frontend/pull/42";
+  for (const url of [backend, frontend]) {
+    const turn = h.holdNextModel();
+    await h.session.prompt(`/pr watch --babysit ${url}`);
+    await turn.entered.promise;
+    turn.release.resolve();
+    await h.session.waitForIdle();
+    assert.match(String(h.calls.at(-1)?.[0].content), new RegExp(url), JSON.stringify(h.notices));
+  }
+  assert.equal(h.calls.length, 2);
+  await h.session.prompt("/pr unwatch 42");
+  assert.match(h.notices.at(-1)!, /Specify one/);
+  await h.session.prompt(`/pr unwatch ${frontend}`);
+  const sessionFile = h.session.sessionManager.getSessionFile()!;
+  await h.close();
+  const r = await setup(t, "one-at-a-time", {...options, sessionFile, feedbackBatches:[1,2], holdInitialModel: true});
+  await r.initialModel!.entered.promise;
+  r.initialModel!.release.resolve();
+  await r.session.waitForIdle();
+  assert.equal(r.calls.length, 1);
+  assert.match(String(r.calls[0]![0].content), /backend\/pull\/42/);
+  assert.match(String(r.calls[0]![0].content), /Review finding 2/);
+  assert.doesNotMatch(String(r.calls[0]![0].content), /Review finding 1/);
+  await r.close();
 });
 
 test("real SDK: three successive creations survive disk restart and selective unwatch", { timeout: 10000 }, async (t) => {
