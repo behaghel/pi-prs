@@ -26,6 +26,25 @@ Pi monitors while running and catches up on resume. It does not need to be
 running in either project. Reopening a stopped Pi process requires external
 automation; the extension does not install a daemon.
 
+### When Pi creates a PR
+
+In a trusted interactive session, `/pr auto` shows the saved choice:
+
+- `offer` (default) suggests a manual watch after successful creation.
+- `/pr auto on` delegates verified new PRs to this session. This permits
+  automatic model turns, edits, pushes and replies. It does not merge or deploy.
+- `/pr auto off` stops future offers and enrollment, not existing watches.
+  Use `/pr list` and `/pr unwatch URL` to inspect and stop those.
+
+Use a standalone `gh pr create` (optionally under `devenv -q shell --`)
+with a single GitHub.com PR URL on its own output line. For another repo use
+`gh pr create --repo OWNER/REPO --head BRANCH ...` with these literal flags
+first. That form checks GitHub, not the current checkout. The local form
+requires a single origin and unchanged branch and commit. Both require no
+prior open PR for the branch, one matching new PR by the authenticated user,
+no fork, and a fresh matching open head. Verification failures never start a
+bare watch. A hold or ambiguous creation may require manual enrollment.
+
 ## ✨ Usage
 
 pi-prs resolves the pull request for the current branch on its own and keeps it
