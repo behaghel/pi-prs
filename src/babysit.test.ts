@@ -29,6 +29,8 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
   const state: {
     branch: string;
     lifecycle: string;
+    localHead?: string;
+    beforeConflictCheck?: () => Promise<void>;
     feedbackLifecycle?: string;
     pullRequest: boolean;
     failDiscovery: boolean;
@@ -101,10 +103,10 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
       execCalls.push(`${name} ${args.join(" ")}`);
       if (name === "git") {
         if (args.includes("remote")) return response("origin");
-        if (args.includes("HEAD") && args.includes("rev-parse") && !args.includes("--abbrev-ref")) return response("a".repeat(40));
+        if (args.includes("HEAD") && args.includes("rev-parse") && !args.includes("--abbrev-ref")) return response(state.localHead ?? "a".repeat(40));
         if (args.includes("symbolic-ref")) return response(state.branch);
         if (args.includes("rev-parse")) return response("origin/feature");
-        if (args.includes("remote.origin.url")) return response("https://github.com/acme/repo.git");
+        if (args.includes("remote.origin.url")) return response(state.remote ?? "https://github.com/acme/repo.git");
         if (args.includes("config"))
           return response(state.remote ?? "remote.origin.url https://github.com/acme/repo.git");
       }
@@ -166,6 +168,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
       }
       if (name === "gh" && args[0] === "pr" && args[1] === "view") {
         if (args[2]?.startsWith("https://") && args.some(arg => arg.startsWith("number,url,state,headRefOid"))) {
+          await state.beforeConflictCheck?.();
           return response({ ...metadata(), number: Number(args[2].split("/").at(-1)), url: args[2] });
         }
         if (args.some(arg => arg.startsWith("headRefOid,state,statusCheckRollup"))) {
@@ -357,6 +360,66 @@ test("unwatch while a deferred review is in flight suppresses its notification",
   assert.match(h.notifications.at(-1)!.text, /Stopped watching/);
   assert.deepEqual(h.deliveries, []);
 });
+
+test("checkout babysitting handles a confirmed conflict once without a host, even after restart", async t => {
+  const h = await setup(t);
+  h.state.feedback = false;
+  h.state.mergeStateStatus = "DIRTY";
+  h.start();
+  await h.command.handler("watch --babysit", h.context());
+  const settle = async () => {
+    await h.lifecycle.get("agent_settled")!({aborted:false}, h.context());
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await settle();
+  await settle();
+  assert.deepEqual(h.deliveries, ["prompt", "pr-merge-conflict"]);
+  const [message, options] = h.customMessages[0]!;
+  assert.match(String(message.content), /acme\/repo#1/);
+  assert.equal(options?.triggerTurn, true);
+  assert.equal((message.details as {head:string}).head, "a".repeat(40));
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.mergeStateStatus = "DIRTY";
+  r.state.feedback = false;
+  r.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(r.deliveries, []);
+});
+
+for (const reason of ["plain", "hold", "abort", "head", "origin", "branch", "clean", "stop", "legacy"]) {
+  test(`checkout conflict defers or skips: ${reason}`, async t => {
+    const h = await setup(t);
+    h.state.feedback = false;
+    h.state.mergeStateStatus = "DIRTY";
+    h.start();
+    await h.command.handler(reason === "plain" ? "watch" : "watch --babysit", h.context());
+    if (reason === "legacy") {
+      const watch = h.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === WATCH_STATE_TYPE)!;
+      h.sessionManager.appendCustomMessageEntry("pr-merge-conflict", "", true, {watch:watch.id, head:"a".repeat(40)});
+    }
+    let held = reason === "hold";
+    h.pi.events.on("pi:availability:v1", raw => {
+      if (held) (raw as {allowed:boolean}).allowed = false;
+    });
+    h.state.beforeConflictCheck = async () => {
+      if (reason === "head") h.state.localHead = "b".repeat(40);
+      if (reason === "origin") h.state.remote = "https://github.com/other/repo.git";
+      if (reason === "branch") h.state.branch = "different";
+      if (reason === "clean") h.state.mergeStateStatus = "CLEAN";
+      if (reason === "stop") await h.command.handler("unwatch", h.context());
+    };
+    await h.lifecycle.get("agent_settled")!({aborted:reason === "abort"}, h.context());
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(h.customMessages, []);
+    if (held) {
+      held = false;
+      await h.lifecycle.get("agent_settled")!({aborted:false}, h.context());
+      await new Promise(resolve => setImmediate(resolve));
+      assert.deepEqual(h.deliveries, ["prompt", "pr-merge-conflict"]);
+    }
+  });
+}
 
 test("URL babysitting waits through dialogs and user aborts, then handles a conflict once per head", async t => {
   const h = await setup(t);

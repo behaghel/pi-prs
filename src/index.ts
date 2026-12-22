@@ -21,6 +21,7 @@ import {
 import { explicitUrl, label, monitors, resolveSelection, selector } from "./monitors.ts";
 import { currentBranch, discoverPullRequest, parseWatchExpectation } from "./discovery.ts";
 import { creation } from "./creation.ts";
+import { checkoutConflict } from "./checkout-conflict.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
@@ -46,9 +47,10 @@ export default async function (pi: ExtensionAPI) {
   let prompting = false;
   pi.on("ui_prompt_start", () => { prompting = true; });
   pi.on("ui_prompt_end", () => { prompting = false; });
-  pi.on("agent_settled", event => {
+  pi.on("agent_settled", async event => {
     if (event.aborted) interrupted = true;
-    return auto.settle(event.aborted);
+    await auto.settle(event.aborted);
+    if (!event.aborted && babysitting) await conflict.check();
   });
   pi.on("input", event => { if (event.source === "interactive") interrupted = false; });
   // Optional synchronous veto. The host can assess relevance out of band;
@@ -60,6 +62,7 @@ export default async function (pi: ExtensionAPI) {
     return request.allowed !== false;
   };
   const deferred = monitors(pi, allow);
+  const conflict = checkoutConflict(pi, allow);
   let babysitting = false;
   let revision = 0;
   const auto = creation(pi, () => revision, allow, target => {
@@ -92,7 +95,9 @@ export default async function (pi: ExtensionAPI) {
       if (target) deferred.remove(target);
     },
     onState: (state) => {
-      pi.events.emit(PI_PR_STATE_CHANNEL, { ...state, additive: true });
+      conflict.update(state);
+      pi.events.emit(PI_PR_STATE_CHANNEL, { ...state, additive: true, checkoutConflicts: true });
+      if (babysitting) void conflict.check();
       deferred.poll();
       footer.publish(state);
     },
@@ -295,6 +300,7 @@ export default async function (pi: ExtensionAPI) {
     poller.stop();
     ++revision;
     interrupted = prompting = false;
+    conflict.reset(ctx);
     auto.reset(ctx);
     deferred.reset(ctx);
     const entries = ctx.sessionManager.getBranch();
@@ -311,6 +317,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     sessionActive = false;
     ++revision;
+    conflict.reset();
     auto.reset();
     deferred.reset();
     poller.stop();

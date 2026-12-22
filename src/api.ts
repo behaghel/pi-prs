@@ -58,6 +58,8 @@ export interface PullRequestSnapshot {
 export interface PullRequestStateEvent {
   protocol: typeof PI_PR_PROTOCOL;
   source: "pi-prs";
+  /** True when pi-prs itself delivers checkout conflict turns. */
+  checkoutConflicts?: boolean;
   /** `owner/name` of the resolved GitHub repository, or "" outside GitHub. */
   repository: string;
   branch: string;
