@@ -1,8 +1,7 @@
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isCiFailureEvent, isFeedbackEvent, type PullRequestTarget } from "./api.ts";
-import { CI_FAILURE_MESSAGE_TYPE } from "./ci-message.ts";
+import { CI_FAILURE_MESSAGE_TYPE, FEEDBACK_MESSAGE_TYPE } from "./api.ts";
 import { parsePullRequestUrl } from "./discovery.ts";
-import { FEEDBACK_MESSAGE_TYPE } from "./message.ts";
 import type { ResumeWatch } from "./poller.ts";
 
 export const WATCH_STATE_TYPE = "pi-prs-watch-state";

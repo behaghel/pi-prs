@@ -4,7 +4,8 @@ import { type CiFailureEvent, isCiFailureEvent } from "./api.ts";
 import { ciLogExcerpt } from "./ci.ts";
 import { hyperlink, shortCommit } from "./format.ts";
 
-export const CI_FAILURE_MESSAGE_TYPE = "pi-prs-ci-failure";
+import { CI_FAILURE_MESSAGE_TYPE } from "./api.ts";
+export { CI_FAILURE_MESSAGE_TYPE };
 
 export function formatCiFailureMessage(event: CiFailureEvent): string {
   const label = `${event.target.owner}/${event.target.name}#${event.target.number}`;
