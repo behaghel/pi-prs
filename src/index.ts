@@ -20,6 +20,7 @@ import {
 } from "./ci-message.ts";
 import { explicitUrl, label, monitors, resolveSelection, selector } from "./monitors.ts";
 import { currentBranch, discoverPullRequest, parseWatchExpectation } from "./discovery.ts";
+import { creation } from "./creation.ts";
 import { createFooterPublisher } from "./footer.ts";
 import { formatModelMessage } from "./format.ts";
 import { loadHtmlConverter } from "./markdown.ts";
@@ -32,7 +33,7 @@ import {
   type WatchState,
 } from "./watch-state.ts";
 
-const USAGE = "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]";
+const USAGE = "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]";
 
 export default async function (pi: ExtensionAPI) {
   await loadHtmlConverter();
@@ -45,7 +46,10 @@ export default async function (pi: ExtensionAPI) {
   let prompting = false;
   pi.on("ui_prompt_start", () => { prompting = true; });
   pi.on("ui_prompt_end", () => { prompting = false; });
-  pi.on("agent_settled", event => { if (event.aborted) interrupted = true; });
+  pi.on("agent_settled", event => {
+    if (event.aborted) interrupted = true;
+    return auto.settle(event.aborted);
+  });
   pi.on("input", event => { if (event.source === "interactive") interrupted = false; });
   // Optional synchronous veto. The host can assess relevance out of band;
   // the next poll must still find the event and validate its own watch.
@@ -58,6 +62,12 @@ export default async function (pi: ExtensionAPI) {
   const deferred = monitors(pi, allow);
   let babysitting = false;
   let revision = 0;
+  const auto = creation(pi, () => revision, allow, target => {
+    if (savedTarget && samePullRequest(savedTarget, target)) return false;
+    deferred.add(target, true, true);
+    deferred.poll();
+    return true;
+  });
 
   const poller = createPoller({
     pi, allow,
@@ -148,6 +158,8 @@ export default async function (pi: ExtensionAPI) {
         },
         { value: "unwatch", label: "unwatch", description: "Stop watching one PR" },
         { value: "list", label: "list", description: "List monitored pull requests" },
+        ...["offer", "on", "off"].map(mode => ({value: `auto ${mode}`, label: `auto ${mode}`,
+          description: "After PR creation: suggest a watch, babysit verified creations, or do nothing"})),
       ];
       const matches = options.filter((option) =>
         option.value.startsWith(prefix),
@@ -158,6 +170,10 @@ export default async function (pi: ExtensionAPI) {
       const words = args.trim().split(/\s+/).filter(Boolean);
       const action = words[0];
 
+      if (action === "auto" && (words.length === 1 || (words.length === 2 && ["offer", "on", "off"].includes(words[1]!)))) {
+        if (words.length === 2) ++revision;
+        return auto.configure(words[1], ctx);
+      }
       const watches = [...deferred.items.values()];
       if (savedTarget) {
         const state = poller.currentState();
@@ -273,6 +289,7 @@ export default async function (pi: ExtensionAPI) {
     poller.stop();
     ++revision;
     interrupted = prompting = false;
+    auto.reset(ctx);
     deferred.reset(ctx);
     const entries = ctx.sessionManager.getBranch();
     const resume = restoreWatch(entries);
@@ -288,6 +305,7 @@ export default async function (pi: ExtensionAPI) {
   pi.on("session_shutdown", () => {
     sessionActive = false;
     ++revision;
+    auto.reset();
     deferred.reset();
     poller.stop();
     footer.clear();
