@@ -14,6 +14,7 @@ import { deliveredFor, samePullRequest } from "./watch-state.ts";
 // Retain the original storage key for existing session delegations.
 const TYPE = "pi-prs-deferred-watches";
 const CONFLICT = "pi-prs-merge-conflict";
+const MERGED = "pi-prs-merged";
 const urlPattern = /^https:\/\/[\w.-]+\/[\w.-]+\/[\w.-]+\/pull\/[1-9]\d*$/;
 export const explicitUrl = (url: string) => /^https:\/\/github\.com\/[a-z\d][a-z\d-]*\/(?!\.{1,2}\/)[\w.-]+\/pull\/[1-9]\d{0,14}$/i.test(url);
 export const selector = (text: string) => /^[1-9]\d*$/.test(text) || urlPattern.test(text);
@@ -38,7 +39,7 @@ async function remoteUrls(pi: ExtensionAPI, cwd: string) {
   return bases.map(b => `https://${b.host}/${b.owner}/${b.name}/pull/`);
 }
 
-export async function resolveSelection(pi: ExtensionAPI, cwd: string, text: string) {
+export async function resolveSelection(pi: ExtensionAPI, cwd: string, text: string, expected: "open" | "merged" = "open") {
   let url = text;
   const urls = explicitUrl(text) ? undefined : await remoteUrls(pi, cwd);
   if (urls && !urlPattern.test(text)) url = urls.length === 1 ? urls[0] + text : "";
@@ -47,7 +48,7 @@ export async function resolveSelection(pi: ExtensionAPI, cwd: string, text: stri
   if (urls && !urls.some(base => (base + target.number).toLowerCase() === url.toLowerCase())) return;
   const view = await gh(pi, ["pr", "view", url, "--json", "number,url,state,headRefOid,mergeStateStatus"], cwd);
   const pr = view.code === 0 && parsePullRequestView(view.stdout);
-  if (pr && pr.lifecycle === "open" && samePullRequest(pr.target, target) &&
+  if (pr && pr.lifecycle === expected && samePullRequest(pr.target, target) &&
       key(pr.target) === url.toLowerCase() && /^[a-f\d]{40}$/i.test(pr.headRefOid)) return pr;
 }
 
@@ -85,6 +86,28 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
       ]);
       if (!current()) return;
       const lifecycle = reviews.value?.lifecycle;
+      const available = () => current() && ctx.isIdle() && !ctx.hasPendingMessages() && ctx.isProjectTrusted();
+      if (lifecycle === "merged" && item.babysit) {
+        item.status = "merged · reassessment pending";
+        // A saved message can outlive the in-memory removal after a restart.
+        const delivered = ctx.sessionManager.getBranch().some(entry =>
+          entry.type === "custom_message" && entry.customType === MERGED &&
+          (entry.details as {url?: string} | undefined)?.url === target.url);
+        if (delivered) return remove(target);
+        if (!available()) return;
+        const live = await resolveSelection(pi, ctx.cwd, target.url, "merged");
+        if (!live || !available()) return;
+        const head = live.headRefOid;
+        if (!assess({kind: "merged", subject: label(target), key: target.url, head,
+          sessionWatch: true, summary: "PR merged; reassess existing commitments"}) || !available()) return;
+        pi.sendMessage({
+          customType: MERGED, display: true, details: {url: target.url, head},
+          content: `GitHub reports ${target.url} merged (PR head ${head}). Review babysitting ends here. Merge is not deployment, proof of effectiveness, or new authorization.
+Reassess only existing commitments for this PR. Respect later instructions, holds, cancellations and unanswered decisions. Continue agreed work if independent of deployment. If it depends on deployment, check existing evidence and keep or register the agreed follow-up where supported; do not activate or poll. Otherwise wait for operator instructions. Do not invent work or repeat completed steps. Preserve and return to any interrupted assignment.`,
+        }, {deliverAs: "followUp", triggerTurn: true});
+        if (current()) remove(target);
+        return;
+      }
       if (lifecycle === "closed" || lifecycle === "merged") {
         remove(target);
         ctx.ui.notify(`${label(target)} ${lifecycle}; stopped watching`, "info");
@@ -104,7 +127,6 @@ export function monitors(pi: ExtensionAPI, assess: (event: Candidate) => boolean
         ctx.ui.notify(`${label(target)} · ${reason}${item.status}`, "info");
       }
       item.fingerprint = fingerprint;
-      const available = () => current() && ctx.isIdle() && !ctx.hasPendingMessages() && ctx.isProjectTrusted();
       if (!item.babysit || !available()) return;
       const head = ci.value.headRefOid;
       if (!/^[a-f\d]{40}$/i.test(head) || lifecycle !== "open") return;

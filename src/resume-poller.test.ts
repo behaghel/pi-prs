@@ -162,6 +162,7 @@ function harness(onWatchChange?: (value: PullRequestTarget | undefined) => void)
     pi,
     allow: () => scenario.available,
     onState: (value) => { states.push(value); },
+    onMerged: () => { order.push("merged"); },
     onFeedback: (_target, value) => { feedback.push(value); order.push("feedback"); },
     onCiFailure: (value) => { ci.push(value); order.push("ci"); },
     onWatchChange: (value) => {
@@ -514,6 +515,18 @@ for (const phase of ["discovery", "feedback"]) {
 }
 
 for (const phase of ["discovery", "feedback"]) {
+  test(`merge reported by ${phase} hands off once before clearing the active watch`, async () => {
+    const h = harness();
+    h.poller.start("/repo", resume());
+    await h.settled();
+    if (phase === "discovery") h.scenario.lifecycle = "MERGED";
+    h.scenario.feedbackLifecycle = "MERGED";
+    await h.tick();
+    await h.tick();
+    assert.deepEqual(h.order, ["watch", "merged", "unwatch"]);
+    h.poller.stop();
+  });
+
   test(`a closed PR reported by ${phase} ends active watch intent`, async () => {
     const h = harness();
     h.poller.start("/repo", resume());

@@ -66,6 +66,15 @@ the others. `/pr list` shows review and CI status. With several watches,
 `/pr unwatch` requires a number or URL. Stopping one survives a restart;
 closed or merged PRs stop automatically.
 
+For a **babysat** PR, a verified merge triggers one final turn when the
+session is available, including on resume. The agent reassesses existing
+commitments: proceed with independent agreed work, wait for deployment
+where required, or wait for operator instructions. A merge is neither
+deployment nor permission for new work. `/pr list` shows pending
+reassessments; `/pr unwatch URL` cancels one before delivery. Plain watches
+and unmerged closures never start this turn. No background launcher is required
+for catch-up, and a stopped Pi process cannot itself wake on merge.
+
 Only the checkout watch drives the footer. A babysitting delegation belongs
 to the session: changing branches or explicitly babysitting another PR keeps
 review and CI turns enabled for that PR. URL babysitting also reports confirmed

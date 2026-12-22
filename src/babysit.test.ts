@@ -581,6 +581,85 @@ test("explicit unwatch survives session reattachment", async (t) => {
   assert.deepEqual(resumed.deliveries, []);
 });
 
+for (const selector of ["", " https://github.com/acme/other/pull/42"]) {
+  test(`babysat merge survives a hold, reassesses once and retires: ${selector || "checkout"}`, async t => {
+    const h = await setup(t);
+    h.state.feedback = false;
+    h.start();
+    await h.command.handler(`watch --babysit${selector}`, h.context());
+    await new Promise(resolve => setImmediate(resolve));
+    h.lifecycle.get("session_shutdown")!({});
+    const resume = async (held: boolean) => {
+      const r = await setup(t, h.sessionManager);
+      r.state.lifecycle = "MERGED";
+      r.pi.events.on("pi:availability:v1", raw => {
+        if (held) (raw as {allowed:boolean}).allowed = false;
+      });
+      r.start();
+      await new Promise(resolve => setImmediate(resolve));
+      return r;
+    };
+    const held = await resume(true);
+    assert.deepEqual(held.deliveries, []);
+    await held.command.handler("list", held.context());
+    assert.match(held.notifications.at(-1)!.text, /merged.*pending/i);
+    held.lifecycle.get("session_shutdown")!({});
+    const ready = await resume(false);
+    assert.deepEqual(ready.deliveries, ["pi-prs-merged"]);
+    const [message, options] = ready.customMessages[0]!;
+    assert.equal(options?.triggerTurn, true);
+    assert.ok(String(message.content).includes(selector.trim() || "https://github.com/acme/repo/pull/1"));
+    assert.match(String(message.content), /not deployment/i);
+    assert.match(String(message.content), /operator instructions/i);
+    ready.lifecycle.get("session_shutdown")!({});
+    const after = await resume(false);
+    assert.deepEqual(after.deliveries, []);
+    await after.command.handler("list", after.context());
+    assert.match(after.notifications.at(-1)!.text, /No pull request/);
+  });
+}
+
+test("unwatch during merge verification cancels the follow-up", async t => {
+  const h = await setup(t);
+  h.start();
+  const url = "https://github.com/acme/other/pull/42";
+  await h.command.handler(`watch --babysit ${url}`, h.context());
+  await new Promise(resolve => setImmediate(resolve));
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t, h.sessionManager);
+  r.state.lifecycle = "MERGED";
+  const exec = r.pi.exec;
+  let cancelled = false;
+  r.pi.exec = async (...args) => {
+    if (args[1].includes(url) && args[1].some(arg => arg.startsWith("number,url,state"))) {
+      await r.command.handler(`unwatch ${url}`, r.context());
+      cancelled = true;
+    }
+    return exec(...args);
+  };
+  r.start();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(cancelled);
+  assert.deepEqual(r.deliveries, []);
+});
+
+for (const [mode, state] of [["watch", "MERGED"], ["watch --babysit", "CLOSED"]] as const) {
+  test(`${mode} ending ${state} does not start a turn`, async t => {
+    const h = await setup(t);
+    h.start();
+    await h.command.handler(`${mode} https://github.com/acme/other/pull/42`, h.context());
+    await new Promise(resolve => setImmediate(resolve));
+    h.lifecycle.get("session_shutdown")!({});
+    const r = await setup(t, h.sessionManager);
+    r.state.lifecycle = state;
+    r.start();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(r.deliveries, []);
+    await r.command.handler("list", r.context());
+    assert.match(r.notifications.at(-1)!.text, /No pull request/);
+  });
+}
+
 test("failed watch does not persist intent that could enable watching on resume", async (t) => {
   const h = await setup(t);
   h.state.failFeedback = true;
