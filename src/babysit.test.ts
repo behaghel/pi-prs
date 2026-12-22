@@ -34,6 +34,10 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     ciFailure: boolean;
     ciHead?: string;
     mergeStateStatus?: string;
+    created?: string;
+    published?: Record<string, string>;
+    author?: boolean;
+    fork?: boolean;
     beforeFeedback?: () => Promise<void>;
     beforeHeadCheck?: () => Promise<void>;
     remote?: string;
@@ -93,13 +97,24 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     exec: async (name: string, args: string[]) => {
       execCalls.push(`${name} ${args.join(" ")}`);
       if (name === "git") {
+        if (args.includes("remote")) return response("origin");
+        if (args.includes("HEAD") && args.includes("rev-parse") && !args.includes("--abbrev-ref")) return response("a".repeat(40));
         if (args.includes("symbolic-ref")) return response(state.branch);
         if (args.includes("rev-parse")) return response("origin/feature");
+        if (args.includes("remote.origin.url")) return response("https://github.com/acme/repo.git");
         if (args.includes("config"))
           return response(state.remote ?? "remote.origin.url https://github.com/acme/repo.git");
       }
       if (name === "gh" && args[0] === "api") {
         const query = args.find((arg) => arg.startsWith("query=")) ?? "";
+        if (query.includes("viewerDidAuthor")) {
+          const branch = args.find(arg => arg.startsWith("branch="))!.slice(7);
+          const created = state.published?.[branch] ?? state.created;
+          const nodes = created ? [{url:created, viewerDidAuthor:state.author !== false,
+            isCrossRepository:!!state.fork, headRefOid:state.ciHead ?? metadata().headRefOid,
+            headRefName:branch}] : [];
+          return response({data:{repository:{pullRequests:{nodes}}}});
+        }
         if (query.includes("headRefName")) {
           return state.failDiscovery
             ? response("", 1)
@@ -182,6 +197,7 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
   const context = (idle = true) =>
     ({
       cwd: "/repo",
+      mode: "tui",
       sessionManager,
       hasUI: false,
       isIdle: () => idle,
@@ -490,11 +506,70 @@ test("cancellation when watching is published skips the prompt and initial feedb
   assert.deepEqual(deliveries, []);
 });
 
+test("standalone creation offers by default, persists opt-in and enrolls two verified PRs at settle", async t => {
+  const h = await setup(t);
+  h.start();
+  const url = "https://github.com/acme/repo/pull/1";
+  const other = "https://github.com/acme/other/pull/2";
+  const create = async (id:string, command:string, pr:string) => {
+    const event = {toolCallId:id,toolName:"bash",input:{command}};
+    h.state.created = undefined;
+    await h.lifecycle.get("tool_call")!(event,h.context());
+    if (id !== "offer") (h.state.published ??= {})[id === "remote" ? "topic" : "feature"] = pr;
+    await h.lifecycle.get("tool_result")!({...event,content:[{type:"text",text:pr}]},h.context());
+  };
+  const settle = () => h.lifecycle.get("agent_settled")!({aborted:false},h.context());
+  await create("offer","gh pr create",url);
+  await settle();
+  assert.match(h.notifications.at(-1)!.text,/\/pr watch --babysit https:/);
+  assert.deepEqual(h.deliveries, []);
+  await h.command.handler("auto on",h.context());
+  await create("local","devenv -q shell -- gh pr create",url);
+  await create("remote","gh pr create --repo acme/other --head topic --title fixture",other);
+  assert.deepEqual(h.deliveries, []);
+  await settle();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.customMessages.length,2);
+  await h.command.handler("list",h.context());
+  assert.match(h.notifications.at(-1)!.text,/other#2 · babysit/);
+  assert.match(h.notifications.at(-1)!.text,/repo#1 · babysit/);
+  h.lifecycle.get("session_shutdown")!({});
+  const r = await setup(t,h.sessionManager);
+  r.start();
+  await r.command.handler("auto",r.context());
+  assert.match(r.notifications.at(-1)!.text,/auto.*on/i);
+});
+
+test("native creation never overrides failed, ambiguous, stale or cancelled work", async t => {
+  for (const mode of ["inspect","error","ambiguous","preexisting","fork","author","head","branch","abort","off","unwatch","hold","foreign"]) {
+    const h = await setup(t);
+    h.start();
+    const url = "https://github.com/acme/repo/pull/1";
+    await h.command.handler("auto on",h.context());
+    if(mode === "preexisting") h.state.created=url;
+    const event = {toolCallId:"id",toolName:"bash",input:{command:mode === "inspect" ? "gh pr view" : "gh pr create"}};
+    await h.lifecycle.get("tool_call")!(event,h.context());
+    h.state.created = url;
+    h.state.fork = mode === "fork";
+    h.state.author = mode !== "author";
+    if(mode === "head") h.state.ciHead="b".repeat(40);
+    const text = mode === "ambiguous" ? `${url}\n${url}` : mode === "foreign" ? url.replace("repo","other") : url;
+    await h.lifecycle.get("tool_result")!({...event,isError:mode === "error",content:[{type:"text",text}]},h.context());
+    if(mode === "off") await h.command.handler("auto off",h.context());
+    if(mode === "branch") h.state.branch="changed";
+    if(mode === "unwatch") await h.command.handler("unwatch",h.context());
+    if(mode === "hold") h.pi.events.on("pi:availability:v1",raw=>{(raw as {allowed:boolean}).allowed=false;});
+    await h.lifecycle.get("agent_settled")!({aborted:mode === "abort"},h.context());
+    await h.command.handler("list",h.context());
+    assert.match(h.notifications.at(-1)!.text,/No pull request/,mode);
+  }
+});
+
 test("pr completion and usage expose babysitting only as a watch flag", async (t) => {
   const { command, context, notifications, messages, execCalls } = await setup(t);
   const complete = command.getArgumentCompletions!;
   assert.deepEqual((await complete(""))?.map((item) => item.value), [
-    "watch", "watch --babysit", "unwatch", "list",
+    "watch", "watch --babysit", "unwatch", "list", "auto offer", "auto on", "auto off",
   ]);
   for (const prefix of ["watch ", "watch --b"]) {
     assert.deepEqual((await complete(prefix))?.map((item) => item.value), [
@@ -520,9 +595,9 @@ test("pr completion and usage expose babysitting only as a watch flag", async (t
   await command.handler("", context());
   for (const args of invalid) await command.handler(args, context());
   assert.deepEqual(notifications, [
-    { text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]", type: "info" },
+    { text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]", type: "info" },
     ...invalid.map(() => ({
-      text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL]", type: "warning",
+      text: "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]", type: "warning",
     })),
   ]);
   assert.deepEqual(messages, []);

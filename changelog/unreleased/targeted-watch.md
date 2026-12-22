@@ -11,3 +11,5 @@ Pass a pull request commit URL after `/pr watch` or `/pr watch --babysit` to che
 Babysitting now follows the session across branches. Existing additional babysat watches can start review and CI turns on reload. Plain additional watches remain notification-only.
 
 Watch a full GitHub.com PR URL from any directory without a companion extension or checkout. Session watches detect confirmed conflicts and wait through dialogs and user aborts. Use the full URL to stop a watch when numbers overlap.
+
+After `gh pr create`, Pi suggests a watch. Use `/pr auto on` to babysit verified creations in this session, including explicit `--repo OWNER/REPO --head BRANCH` targets. `/pr auto off` silences offers without cancelling watches.
