@@ -28,13 +28,19 @@ automation; the extension does not install a daemon.
 
 ### When Pi creates a PR
 
-In a trusted interactive session, `/pr auto` shows the saved choice:
+After a verified creation, a trusted interactive session asks **Babysit OWNER/REPO#NUMBER?**
+Choose **Yes** or **No** for this PR, or **Always** or **Never** for this and
+future creations across repositories and sessions sharing your Pi agent directory.
+Escape skips this PR without changing any setting. Babysitting permits automatic
+model turns, edits, pushes and replies. It does not merge or deploy.
 
-- `offer` (default) suggests a manual watch after successful creation.
-- `/pr auto on` delegates verified new PRs to this session. This permits
-  automatic model turns, edits, pushes and replies. It does not merge or deploy.
-- `/pr auto off` stops future offers and enrollment, not existing watches.
-  Use `/pr list` and `/pr unwatch URL` to inspect and stop those.
+`/pr auto` shows the effective setting. `/pr auto offer` (ask), `/pr auto on`
+(babysit) and `/pr auto off` (skip) override the global choice for this session.
+Choosing Always or Never replaces the current override and saves the global
+choice in `pi-prs-auto.json` in Pi's agent directory. `/pr auto reset` clears
+that choice and the current override, returning to asking. Other sessions'
+explicit overrides remain intact. None of these commands cancels a watch;
+use `/pr list` and `/pr unwatch URL` to inspect and stop those.
 
 Use a standalone `gh pr create` (optionally under `devenv -q shell --`)
 with a single GitHub.com PR URL on its own output line. For another repo use

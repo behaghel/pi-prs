@@ -33,7 +33,7 @@ import {
   type WatchState,
 } from "./watch-state.ts";
 
-const USAGE = "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off]";
+const USAGE = "Usage: /pr watch [--babysit] [number|PR-URL|PR-commit-URL] | /pr list | /pr unwatch [number|PR-URL] | /pr auto [offer|on|off|reset]";
 
 export default async function (pi: ExtensionAPI) {
   await loadHtmlConverter();
@@ -163,8 +163,9 @@ export default async function (pi: ExtensionAPI) {
         },
         { value: "unwatch", label: "unwatch", description: "Stop watching one PR" },
         { value: "list", label: "list", description: "List monitored pull requests" },
-        ...["offer", "on", "off"].map(mode => ({value: `auto ${mode}`, label: `auto ${mode}`,
-          description: "After PR creation: suggest a watch, babysit verified creations, or do nothing"})),
+        ...["offer", "on", "off", "reset"].map(mode => ({value: `auto ${mode}`, label: `auto ${mode}`,
+          description: mode === "reset" ? "Reset global and current session choices to ask" :
+            "This session: ask after creation, babysit verified creations, or do nothing"})),
       ];
       const matches = options.filter((option) =>
         option.value.startsWith(prefix),
@@ -175,7 +176,7 @@ export default async function (pi: ExtensionAPI) {
       const words = args.trim().split(/\s+/).filter(Boolean);
       const action = words[0];
 
-      if (action === "auto" && (words.length === 1 || (words.length === 2 && ["offer", "on", "off"].includes(words[1]!)))) {
+      if (action === "auto" && (words.length === 1 || (words.length === 2 && ["offer", "on", "off", "reset"].includes(words[1]!)))) {
         if (words.length === 2) ++revision;
         return auto.configure(words[1], ctx);
       }

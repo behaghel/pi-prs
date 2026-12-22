@@ -1,4 +1,7 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PullRequestTarget } from "./api.ts";
 import { currentBranch, parseGitHubRemote, parsePullRequestUrl } from "./discovery.ts";
 import { gh, git } from "./exec.ts";
@@ -6,6 +9,30 @@ import { explicitUrl, label, resolveSelection } from "./monitors.ts";
 import type { Candidate } from "./poller.ts";
 
 const preference = "pi-prs-auto";
+const choices = ["Yes — this PR", "Always — all Pi sessions", "No — skip this PR", "Never — all Pi sessions"];
+const preferenceFile = () => join(getAgentDir(), "pi-prs-auto.json");
+
+// Read at creation time so another running session's choice is respected.
+function globalMode() {
+  try {
+    const value = JSON.parse(readFileSync(preferenceFile(), "utf8"));
+    if (value === "on" || value === "off") return value as "on" | "off";
+  } catch { /* Missing or unreadable preferences never authorize enrollment. */ }
+  return "offer";
+}
+
+function saveGlobal(mode: "on" | "off" | "reset") {
+  const file = preferenceFile();
+  if (mode === "reset") return rmSync(file, {force:true});
+  mkdirSync(getAgentDir(), {recursive:true, mode:0o700});
+  const temp = `${file}.${randomUUID()}`;
+  try {
+    writeFileSync(temp, JSON.stringify(mode), {flag:"wx", mode:0o600});
+    renameSync(temp, file);
+  } finally {
+    rmSync(temp, {force:true});
+  }
+}
 const create = /^\s*(?:devenv\s+(?:-q\s+|--quiet\s+)?shell\s+--\s+)?gh\s+pr\s+create(?:\s+|$)/;
 const query = `query($owner:String!,$name:String!,$branch:String!){
   repository(owner:$owner,name:$name){pullRequests(states:OPEN,headRefName:$branch,first:2){
@@ -45,7 +72,8 @@ export function creation(pi: ExtensionAPI, revision: () => number,
   allow: (candidate: Candidate) => boolean, enroll: (target: PullRequestTarget) => boolean) {
   const attempts = new Map<string, Attempt>();
   const pending: (Attempt & {url: string})[] = [];
-  let mode = "offer";
+  let override: string | undefined;
+  const mode = () => override ?? globalMode();
   let context: ExtensionContext | undefined;
   function reset(ctx?: ExtensionContext) {
     context = ctx?.mode === "tui" ? ctx : undefined;
@@ -53,31 +81,34 @@ export function creation(pi: ExtensionAPI, revision: () => number,
     pending.length = 0;
     const entry = context?.sessionManager.getBranch().findLast(e => e.type === "custom" && e.customType === preference);
     const saved = entry?.type === "custom" ? entry.data as {session?:string; mode?:string} : undefined;
-    mode = saved && saved.session === context?.sessionManager.getSessionId() &&
-      (saved.mode === "on" || saved.mode === "off") ? saved.mode : "offer";
+    override = saved && saved.session === context?.sessionManager.getSessionId() &&
+      (saved.mode === "on" || saved.mode === "off" || saved.mode === "offer") ? saved.mode : undefined;
   }
   function configure(value: string | undefined, ctx: ExtensionContext) {
     if (value) {
       if (!context?.isProjectTrusted()) return ctx.ui.notify("Use a trusted interactive session", "warning");
-      mode = value;
+      if (value === "reset") {
+        try { saveGlobal("reset"); }
+        catch { return ctx.ui.notify("Could not reset the global PR preference", "warning"); }
+      }
+      override = value === "reset" ? undefined : value;
       attempts.clear();
       pending.length = 0;
-      pi.appendEntry(preference, {session: context.sessionManager.getSessionId(), mode});
+      pi.appendEntry(preference, {session: context.sessionManager.getSessionId(), mode: override});
     }
-    ctx.ui.notify(`PR auto: ${mode}. /pr auto offer | on | off. On permits review and CI turns, edits, pushes and replies for verified creations.`, "info");
+    ctx.ui.notify(`PR auto: ${mode()} (${override ? "session override" : "global"}). /pr auto offer | on | off sets this session. /pr auto reset clears the global choice and this override. On permits automatic turns, edits, pushes and replies.`, "info");
   }
   pi.on("before_agent_start", event => {
-    if (!context?.isProjectTrusted() || mode === "off") return;
+    if (!context?.isProjectTrusted() || mode() === "off") return;
     return {systemPrompt: event.systemPrompt +
       "\nFor GitHub PR creation use a standalone gh pr create command, leaving the URL on its own line. For another repository put --repo OWNER/REPO --head BRANCH first. Respect manual opt-outs. Do not claim a watch before checking enrollment."};
   });
   pi.on("tool_call", async (event, ctx) => {
-    if (!context || mode === "off" || !ctx.isProjectTrusted() || event.toolName !== "bash") return;
+    if (!context || !ctx.isProjectTrusted() || event.toolName !== "bash") return;
     const command = event.input.command;
-    if (typeof command !== "string" || !create.test(command)) return;
+    if (typeof command !== "string" || !create.test(command) || mode() === "off") return;
     const attempt: Attempt = {revision: revision()};
     attempts.set(event.toolCallId, attempt);
-    if (mode !== "on") return;
     try {
       const source = await sourceFor(pi, ctx.cwd, command);
       if (source && !["main", "master"].includes(source.branch) &&
@@ -97,31 +128,54 @@ export function creation(pi: ExtensionAPI, revision: () => number,
     attempts.clear();
     if (!ctx || aborted) return;
     for (const {source, url, revision: token} of batch) {
-      const current = () => ctx === context && token === revision() && ctx.isProjectTrusted() && mode !== "off";
+      const current = () => ctx === context && token === revision() && ctx.isProjectTrusted() && mode() !== "off";
       if (!current()) continue;
       const parsed = parsePullRequestUrl(url);
       if (!parsed) continue;
       const target = {...parsed, url};
       const offer = () => ctx.ui.notify(`Not enrolled. To babysit: /pr watch --babysit ${url}`, "info");
-      if (!source || mode !== "on" || `${target.owner}/${target.name}`.toLowerCase() !== source.repo) {
+      if (!source || `${target.owner}/${target.name}`.toLowerCase() !== source.repo) {
         offer();
         continue;
       }
-      try {
+      const verify = async () => {
         const pulls = await open(pi, ctx.cwd, source);
         const pr = pulls?.length === 1 ? pulls[0] : undefined;
         const live = pr?.url === url && await resolveSelection(pi, ctx.cwd, url);
         const local = source.head ? await sourceFor(pi, ctx.cwd, "gh pr create") : undefined;
-        if (!current()) continue;
+        if (!current()) return;
         if (!pr || !live || live.headRefOid !== pr.headRefOid || pr.headRefName !== source.branch || pr.viewerDidAuthor !== true ||
             pr.isCrossRepository !== false || !/^[a-f\d]{40}$/.test(pr.headRefOid) ||
             (source.head && (source.head !== pr.headRefOid || local?.head !== source.head ||
               local.repo !== source.repo || local.branch !== source.branch)) ||
-            !ctx.isIdle() || ctx.hasPendingMessages() || !allow({kind:"creation", subject:label(target), key:url, head:pr.headRefOid, summary:"Verified PR creation"})) {
-          offer();
-          continue;
-        }
+            !ctx.isIdle() || ctx.hasPendingMessages() || !allow({kind:"creation", subject:label(target), key:url, head:pr.headRefOid, summary:"Verified PR creation"})) return;
+        return live.headRefOid;
+      };
+      try {
+        const head = await verify();
         if (!current()) continue;
+        if (!head) { offer(); continue; }
+        if (mode() === "offer") {
+          if (!ctx.hasUI || !ctx.ui.select) { offer(); continue; }
+          const answer = await ctx.ui.select(
+            `Babysit ${label(target)}? Allows automatic turns, edits, pushes and replies.`, [...choices]);
+          if (!current()) continue;
+          if (answer === choices[1] || answer === choices[3]) {
+            try {
+              saveGlobal(answer === choices[1] ? "on" : "off");
+              if (override) {
+                override = undefined;
+                pi.appendEntry(preference, {session: ctx.sessionManager.getSessionId()});
+              }
+              ctx.ui.notify("Global PR choice saved. /pr auto reset to ask again.", "info");
+            } catch { ctx.ui.notify("Could not save global choice; applying to this PR only", "warning"); }
+          }
+          if (answer !== choices[0] && answer !== choices[1]) continue;
+          // The dialog may have been open while the PR, checkout or hold changed.
+          const confirmed = await verify();
+          if (!current()) continue;
+          if (confirmed !== head) { offer(); continue; }
+        }
         if (!enroll(target)) {
           ctx.ui.notify(`Already watching ${label(target)}. Check /pr list for the current mode.`, "info");
           continue;
