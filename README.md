@@ -49,25 +49,41 @@ scheduler. With `attentionProtocol === 1`:
 
 ### When Pi creates a PR
 
-After a verified creation, a trusted interactive session asks **Babysit OWNER/REPO#NUMBER?**
-Choose **Yes** or **No** for this PR, or **Always** or **Never** for this and
-future creations across repositories and sessions sharing your Pi agent directory.
-Escape skips this PR without changing any setting. Babysitting permits automatic
-model turns, edits, pushes and replies. It does not merge or deploy.
+By default, a trusted interactive session asks **Babysit OWNER/REPO#NUMBER?**
+after a verified creation. **Yes** and **No** apply once. Escape skips this PR.
+Babysitting permits automatic model turns, edits, pushes and replies. It does
+not merge or deploy.
 
-`/pr auto` shows the effective setting. `/pr auto offer` (ask), `/pr auto on`
-(babysit) and `/pr auto off` (skip) override the global choice for this session.
-Choosing Always or Never replaces the current override and saves the global
-choice in `pi-prs-auto.json` in Pi's agent directory. `/pr auto reset` clears
-that choice and the current override, returning to asking. Other sessions'
-explicit overrides remain intact. None of these commands cancels a watch;
-use `/pr list` and `/pr unwatch URL` to inspect and stop those.
+`/pr auto` shows the effective setting and its source. In descending priority:
+
+1. `/pr auto on` (babysit), `/pr auto offer` (ask) or `/pr auto off` (skip)
+   explicitly sets this session, including after resume.
+2. **Never** blocks automatic defaults across sessions sharing the Pi agent directory.
+3. A launcher can pass `pi --pr-auto on`, `--pr-auto offer` or `--pr-auto off`.
+   The default applies only to verified PRs targeting the GitHub.com repository
+   identified at startup. It is not saved: supply it again on resume.
+4. **Always** enables babysitting by default, including in other repositories
+   unless overridden there. Without a choice, Pi asks.
+
+Always and Never replace this session's override and save a global choice in
+`pi-prs-auto.json`. An unreadable preference prompts rather than automatically
+enrolling. `/pr auto reset` clears the global choice and this session's override,
+revealing any launcher default. Other sessions' explicit overrides remain intact.
+No setting changes existing watches; use `/pr list` and `/pr unwatch URL`.
+
+With `--pr-auto`, Pi uses the current branch's upstream remote, or the only
+remote when no upstream is configured. It does not guess between a fork and
+`origin`. An invalid mode or ambiguous checkout produces a warning and leaves
+normal session and global preferences in effect. Switching branches does not
+move the default. If a new branch has no upstream in a multi-remote checkout,
+set its upstream and relaunch to pick up the default.
 
 Use a standalone `gh pr create` (optionally under `devenv -q shell --`)
 with a single GitHub.com PR URL on its own output line. For another repo use
 `gh pr create --repo OWNER/REPO --head BRANCH ...` with these literal flags
 first. That form checks GitHub, not the current checkout. The local form
-requires a single origin and unchanged branch and commit. Both require no
+requires an unchanged repository, branch and commit. Without a resolved
+launcher default, local detection still requires a single `origin`. Both require no
 prior open PR for the branch, one matching new PR by the authenticated user,
 no fork, and a fresh matching open head. Verification failures never start a
 bare watch. A hold or ambiguous creation may require manual enrollment.
