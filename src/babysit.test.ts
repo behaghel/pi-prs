@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -17,7 +17,7 @@ import { restoreWatch, WATCH_STATE_TYPE } from "./watch-state.ts";
 
 type Command = Parameters<ExtensionAPI["registerCommand"]>[1];
 
-async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/repo")) {
+async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/repo"), prAuto?: string) {
   let command: Command | undefined;
   const messages: Parameters<ExtensionAPI["sendMessage"]>[] = [];
   const customMessages: Parameters<ExtensionAPI["sendMessage"]>[] = [];
@@ -46,6 +46,8 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     beforeFeedback?: () => Promise<void>;
     beforeHeadCheck?: () => Promise<void>;
     remote?: string;
+    remotes?: Record<string, string>;
+    tracking?: string;
   } = {
     branch: "feature",
     lifecycle: "OPEN",
@@ -81,6 +83,8 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
       lifecycle.set(name, callback),
     appendEntry: (type: string, data: unknown) => sessionManager.appendCustomEntry(type, data),
     registerMessageRenderer: () => {},
+    registerFlag: (name: string) => assert.equal(name, "pr-auto"),
+    getFlag: (name: string) => name === "pr-auto" ? prAuto : undefined,
     registerCommand: (name: string, value: Command) => {
       assert.equal(name, "pr");
       command = value;
@@ -102,7 +106,9 @@ async function setup(t: TestContext, sessionManager = SessionManager.inMemory("/
     exec: async (name: string, args: string[]) => {
       execCalls.push(`${name} ${args.join(" ")}`);
       if (name === "git") {
-        if (args.includes("remote")) return response("origin");
+        if (args.includes("for-each-ref")) return response(state.tracking ?? "");
+        if (args.includes("get-url")) return response(state.remotes?.[args.at(-1)!] ?? state.remote ?? "https://github.com/acme/repo.git");
+        if (args.includes("remote")) return response(Object.keys(state.remotes ?? {origin:""}).join("\n"));
         if (args.includes("HEAD") && args.includes("rev-parse") && !args.includes("--abbrev-ref")) return response(state.localHead ?? "a".repeat(40));
         if (args.includes("symbolic-ref")) return response(state.branch);
         if (args.includes("rev-parse")) return response("origin/feature");
@@ -570,6 +576,87 @@ test("cancellation when watching is published skips the prompt and initial feedb
   await command.handler("watch --babysit", context());
   assert.deepEqual(messages, []);
   assert.deepEqual(deliveries, []);
+});
+
+test("repository creation policy is scoped, lower than Never and session choices, and never saved", async t => {
+  const home = mkdtempSync(join(tmpdir(), "pi-prs-repo-"));
+  const old = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = home;
+  t.after(() => {
+    if (old === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = old;
+    rmSync(home, {recursive:true, force:true});
+  });
+  const global = join(home, "pi-prs-auto.json");
+  type Checkout = {remotes: Record<string, string>; tracking?: string; switchTo?: string};
+  async function run(flag: string, remote = false, override?: string, trusted = true, checkout?: Checkout) {
+    const h = await setup(t, undefined, flag);
+    h.state.feedback = false;
+    const ctx = h.context();
+    let asked = false;
+    Object.assign(ctx, {hasUI:true, isProjectTrusted: () => trusted});
+    ctx.ui.select = async () => { asked = true; return undefined; };
+    if (checkout) Object.assign(h.state, checkout);
+    await h.lifecycle.get("session_start")!({}, ctx);
+    const warnings = h.notifications.filter(n => n.type === "warning").map(n => n.text);
+    if (checkout?.switchTo) {
+      h.state.tracking = checkout.switchTo;
+      await h.lifecycle.get("session_tree")!({}, ctx);
+    }
+    await h.command.handler(override ? `auto ${override}` : "auto", ctx);
+    const status = h.notifications.at(-1)?.text;
+    const command = remote ? "gh pr create --repo acme/other --head topic" : "gh pr create";
+    const event = {toolCallId:"id", toolName:"bash", input:{command}};
+    await h.lifecycle.get("tool_call")!(event,ctx);
+    h.state.created = `https://github.com/acme/${remote ? "other" : "repo"}/pull/1`;
+    await h.lifecycle.get("tool_result")!({...event,content:[{type:"text",text:h.state.created}]},ctx);
+    await h.lifecycle.get("agent_settled")!({aborted:false},ctx);
+    await h.command.handler("list",ctx);
+    const enrolled = h.notifications.at(-1)!.text.includes("#1 · babysit");
+    h.lifecycle.get("session_shutdown")!({});
+    return {status, warnings, outcome: enrolled ? "watch" : asked ? "offer" : "skip", session: h.sessionManager};
+  }
+  const on = "on";
+  const first = await run(on);
+  assert.equal(first.outcome, "watch");
+  assert.match(first.status!, /on .*repository.*acme\/repo/i);
+  assert.equal(existsSync(global), false);
+  const resumed = await setup(t, first.session, "off");
+  await resumed.start();
+  await resumed.command.handler("auto",resumed.context());
+  assert.match(resumed.notifications.at(-1)!.text,/off .*repository/i);
+  await resumed.command.handler("list",resumed.context());
+  assert.match(resumed.notifications.at(-1)!.text, /repo#1 · babysit/);
+  assert.equal((await run(on, true)).outcome, "offer");
+  assert.equal((await run(on, false, "off")).outcome, "skip");
+  assert.equal((await run(on, false, undefined, false)).outcome, "skip");
+  assert.equal((await run("acme/repo=on")).outcome, "offer");
+  const fork = "git@github.com:Acme/Repo.git";
+  const remotes = {origin: "https://github.com/acme/other.git", fork};
+  const local = (checkout: Checkout) => run(on, false, undefined, true, checkout);
+  assert.equal((await local({remotes, tracking:"fork"})).outcome, "watch");
+  assert.equal((await local({remotes:{fork}})).outcome, "watch");
+  const moved = await run(on, true, undefined, true, {remotes, tracking:"fork", switchTo:"origin"});
+  assert.match(moved.status!, /repository acme\/repo/i);
+  assert.equal(moved.outcome, "offer");
+  const uncertain: Checkout[] = [{remotes}, {remotes:{}}, {remotes:{origin:"https://example.net/acme/repo"}},
+    {remotes:{fork}, tracking:"missing"}, {remotes:{fork:`${fork}\n${fork}`}}];
+  for (const checkout of uncertain) {
+    const ambiguous = await local(checkout);
+    assert.notEqual(ambiguous.outcome, "watch");
+    assert.ok(ambiguous.warnings.some(w => w.includes("--pr-auto")));
+  }
+  writeFileSync(global, "not valid JSON");
+  assert.equal((await run(on)).outcome, "offer", "an unreadable Never decision must not authorize work");
+  writeFileSync(global, JSON.stringify("on"));
+  assert.equal((await run("offer")).outcome, "offer");
+  assert.equal((await run("off")).outcome, "skip");
+  assert.equal((await run("off", true)).outcome, "watch");
+  writeFileSync(global, JSON.stringify("off"));
+  const blocked = await run(on);
+  assert.equal(blocked.outcome, "skip");
+  assert.match(blocked.status!, /never/i);
+  assert.equal((await run(on, false, "on")).outcome, "watch");
 });
 
 for (const answer of ["Yes", "Always", "No", "Never", undefined]) {

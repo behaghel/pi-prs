@@ -48,6 +48,7 @@ test("CI events use follow-up delivery, compact rendering, and session cleanup",
       callback: (...args: any[]) => any,
     ) => renderers.set(name, callback),
     registerCommand: () => {},
+    registerFlag: () => {},
     sendMessage: (message: any, options: any) =>
       messages.push({ message, options }),
     exec: async () => ({ code: 0, stdout: "", stderr: "" }),

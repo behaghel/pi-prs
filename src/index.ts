@@ -294,14 +294,14 @@ export default async function (pi: ExtensionAPI) {
     },
   });
 
-  const startSession = (ctx: ExtensionContext) => {
+  const startSession = (ctx: ExtensionContext, tree = false) => {
     // Shutdown stops timers, not the persisted watch intent. Rebuild from the
     // active branch on reattachment and tree navigation, without a babysit prompt.
     poller.stop();
     ++revision;
     interrupted = prompting = false;
     conflict.reset(ctx);
-    auto.reset(ctx);
+    const ready = auto.reset(ctx, tree);
     deferred.reset(ctx);
     const entries = ctx.sessionManager.getBranch();
     const resume = restoreWatch(entries);
@@ -310,9 +310,10 @@ export default async function (pi: ExtensionAPI) {
     savedTarget = resume?.target;
     sessionActive = true;
     poller.start(ctx.cwd, resume);
+    return ready;
   };
   pi.on("session_start", (_event, ctx) => startSession(ctx));
-  pi.on("session_tree", (_event, ctx) => startSession(ctx));
+  pi.on("session_tree", (_event, ctx) => startSession(ctx, true));
 
   pi.on("session_shutdown", () => {
     sessionActive = false;
